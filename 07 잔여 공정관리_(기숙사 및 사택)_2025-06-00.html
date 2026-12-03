@@ -42903,6 +42903,19 @@
         }
 
         let accordionPostToggleSeq = 0;
+        let scheduleOpenAutoScroll = null;
+
+        function cancelScheduleOpenAutoScroll() {
+            if (!scheduleOpenAutoScroll) return;
+            scheduleOpenAutoScroll.timers.forEach(timer => clearTimeout(timer));
+            scheduleOpenAutoScroll = null;
+        }
+
+        function finishScheduleOpenAutoScroll(opening = scheduleOpenAutoScroll) {
+            if (!opening || opening !== scheduleOpenAutoScroll) return;
+            if (tryScrollToTodayIfReady()) cancelScheduleOpenAutoScroll();
+        }
+
         function scheduleAccordionPostToggle(task) {
             if (typeof task !== 'function') return;
             const seq = ++accordionPostToggleSeq;
@@ -42939,6 +42952,7 @@
                 const scheduleWasOpen = !!(scheduleItem && scheduleItem.classList.contains('open'));
                 const isClosingSchedule = !!(scheduleItem && scheduleWasOpen && (clickedItem === scheduleItem ? isCurrentlyOpen : true));
                 if (isClosingSchedule) {
+                    cancelScheduleOpenAutoScroll();
                     scheduleItem.classList.add('codex-schedule-closing-instant');
                     const scheduleContent = scheduleItem.querySelector('.accordion-content');
                     if (scheduleContent) {
@@ -43023,6 +43037,12 @@
                     }
                     return;
                 }
+                const isOpeningSchedule = clickedItem.id === 'projectView';
+                const opening = isOpeningSchedule ? { timers: [] } : null;
+                if (opening) {
+                    cancelScheduleOpenAutoScroll();
+                    scheduleOpenAutoScroll = opening;
+                }
                 scheduleAccordionPostToggle(() => {
                     if (!clickedItem || !clickedItem.isConnected || !clickedItem.classList.contains('open')) return;
                     // Ensure sub-accordions inside the just-opened/focused section are rendered correctly (if applicable)
@@ -43030,21 +43050,14 @@
                         setupSettlementAccordions(); // Re-setup listeners if needed
                     }
                     // Add listeners for control section toggles if schedule accordion is opened
-                    if (clickedItem.id === 'projectView') {
+                    if (isOpeningSchedule) {
                         try { window.__refreshScheduleAccordionObservers?.(); } catch (e) { }
                         setupControlSectionToggles(clickedItem.querySelector('#controlsSection'));
-                        window.__scrollToTodayOnScheduleOpen = true;
-                        const autoScrollDelays = [0, 50, 150, 300, 500, 800, 1200, 1600];
-                        autoScrollDelays.forEach(d => {
-                            setTimeout(() => {
-                                requestAnimationFrame(() => {
-                                    if (clickedItem && clickedItem.classList.contains('open')) {
-                                        if (typeof scrollToToday === 'function' && scrollToToday()) {
-                                            window.__scrollToTodayOnScheduleOpen = false;
-                                        }
-                                    }
-                                });
-                            }, d);
+                        if (opening !== scheduleOpenAutoScroll) return;
+                        [0, 50, 150, 300, 500, 800, 1200, 1600].forEach(delay => {
+                            opening.timers.push(setTimeout(() => {
+                                if (opening === scheduleOpenAutoScroll) requestAnimationFrame(() => finishScheduleOpenAutoScroll(opening));
+                            }, delay));
                         });
                     }
                 });
@@ -43059,10 +43072,13 @@
                     }
                 } catch (err) {}
                 if (content) {
+                    const openingSequence = accordionPostToggleSeq;
                     content.__transitionHandled = false;
                     const handleTransitionEnd = function (e) {
+                        if (isOpeningSchedule && e.target !== content) return;
                         if (e.propertyName === 'max-height' || e.propertyName === 'opacity' || e.propertyName === 'height') {
                             content.removeEventListener('transitionend', handleTransitionEnd);
+                            if (isOpeningSchedule && (content.__transitionHandled || openingSequence !== accordionPostToggleSeq || !clickedItem.classList.contains('open'))) return;
                             content.__transitionHandled = true;
                             try {
                                 adjustOverviewMaxHeight();
@@ -43076,7 +43092,8 @@
                                 requestAnimationFrame(() => render());
                             }
                             requestAnimationFrame(() => {
-                                if (typeof scrollToToday === 'function') scrollToToday();
+                                if (isOpeningSchedule) finishScheduleOpenAutoScroll(opening);
+                                else if (typeof scrollToToday === 'function') scrollToToday();
                             });
                         }
                     };
@@ -43085,6 +43102,10 @@
                     // Fallback: if no transition fires (e.g., no CSS transition), use RAF
                     requestAnimationFrame(() => {
                         requestAnimationFrame(() => {
+                            if (isOpeningSchedule) {
+                                content.removeEventListener('transitionend', handleTransitionEnd);
+                                if (openingSequence !== accordionPostToggleSeq || !clickedItem.classList.contains('open')) return;
+                            }
                             // Check if handler was already called
                             if (!content.__transitionHandled) {
                                 content.__transitionHandled = true;
@@ -43442,6 +43463,14 @@
             menu.style.top = Math.round(Math.max(8, top)) + 'px';
         }
 
+        function focusLegendSelectOption(menu, option) {
+            option.focus({ preventScroll: true });
+            const top = option.offsetTop;
+            const bottom = top + option.offsetHeight;
+            if (top < menu.scrollTop) menu.scrollTop = top;
+            else if (bottom > menu.scrollTop + menu.clientHeight) menu.scrollTop = bottom - menu.clientHeight;
+        }
+
         function codexLegendSelectMenuKey20260729(event) {
             const state = codexLegendSelectState20260729;
             if (!state || state.menu !== event.currentTarget) return;
@@ -43459,7 +43488,7 @@
             else if (event.key === 'End') nextIndex = options.length - 1;
             else if (event.key === 'ArrowDown') nextIndex = Math.min(options.length - 1, currentIndex + 1);
             else if (event.key === 'ArrowUp') nextIndex = Math.max(0, currentIndex < 0 ? options.length - 1 : currentIndex - 1);
-            options[nextIndex].focus({ preventScroll: true });
+            focusLegendSelectOption(state.menu, options[nextIndex]);
         }
 
         function codexLegendSelectOpen20260729(select, trigger) {
@@ -43529,7 +43558,7 @@
             document.addEventListener('keydown', codexLegendSelectDocumentKey20260729, true);
             window.addEventListener('resize', codexLegendSelectViewportChange20260729, { passive: true });
             window.addEventListener('scroll', codexLegendSelectViewportChange20260729, { passive: true });
-            if (selectedButton) selectedButton.focus({ preventScroll: true });
+            if (selectedButton) focusLegendSelectOption(menu, selectedButton);
         }
 
         function codexLegendSelectEnhance20260729(select) {
@@ -44722,7 +44751,7 @@
             const active = !!(legendStatusFilter && legendStatusFilter !== '전체') ||
                 showOnlyChanged || isCustomZoomActive || hierarchyOrder === 'bottom' || shortcutState.collapseAll || !!window._viewFilterActive ||
                 !!(window.CodexWorkContentSearch && window.CodexWorkContentSearch.isApplied()) ||
-                !!(window.GanttDisplayOptions && Object.values(window.GanttDisplayOptions).some(value => value === false)) ||
+                !!window.ViewFilterState?.hasExcludedDisplayOptions?.() ||
                 !!(searchInput && searchInput.value.trim()) ||
                 controls.some(id => {
                     const el = document.getElementById(id);
@@ -63416,10 +63445,12 @@ window.__normalizedTokenCache = window.__normalizedTokenCache || new Map();
                     // \uac1c\uc120\uc0ac\ud56d 2: \ubc14\ub85c\uac00\uae30 \ub3d9\uae30\ud654
                     syncShortcutsFromOriginal();
                     if (!skipAutoScroll) {
+                        const opening = scheduleOpenAutoScroll;
                         // [PERF-V2] RAF \uae30\ubc18 \uc2a4\ud06c\ub864 (setTimeout \uc81c\uac70)
                         requestAnimationFrame(() => {
                             requestAnimationFrame(() => {
-                                scrollToToday();
+                                if (opening) finishScheduleOpenAutoScroll(opening);
+                                else scrollToToday();
                             });
                         });
                     }
@@ -67270,10 +67301,7 @@ function sortSiCenterCustomerRows(table, columnIndex, direction) {
         if (!window.__scheduleAccordionAutoScrollInstalled) {
             window.__scheduleAccordionAutoScrollInstalled = true;
             const handleScheduleAutoScroll = () => {
-                if (!window.__scrollToTodayOnScheduleOpen) return;
-                if (tryScrollToTodayIfReady()) {
-                    window.__scrollToTodayOnScheduleOpen = false;
-                }
+                finishScheduleOpenAutoScroll();
             };
             document.addEventListener('gantt-rendered', handleScheduleAutoScroll, { passive: true });
             document.addEventListener('instant-response:gantt-rendered', handleScheduleAutoScroll, { passive: true });
@@ -70335,19 +70363,22 @@ function sortSiCenterCustomerRows(table, columnIndex, direction) {
                         const dataToRender = (typeof getFilteredAndSortedData === 'function') ? getFilteredAndSortedData() : (typeof window.projectData !== 'undefined' && Array.isArray(window.projectData) && window.projectData.length > 0) ?
                             window.projectData : (typeof projectData !== 'undefined' && Array.isArray(projectData) && projectData.length > 0) ? projectData : [];
 
-                        if (!dataToRender || dataToRender.length === 0) return;
+                        if (!Array.isArray(dataToRender) || !dataToRender.some(project =>
+                            Array.isArray(project?.dependsOn) && project.dependsOn.length > 0)) return;
 
                         // \uac01 title-item\uc758 \uc704\uce58 \uc218\uc9d1
                         const titlePositions = new Map();
                         const titleItems = titlesBody.querySelectorAll('.title-item');
+                        if (titleItems.length === 0) return;
+                        const parentRect = titlesBodyWrapper.getBoundingClientRect();
+                        const scrollTop = titlesBody.scrollTop;
 
                         titleItems.forEach(titleItem => {
                             const projectId = titleItem.dataset.projectId;
                             if (!projectId) return;
 
                             const rect = titleItem.getBoundingClientRect();
-                            const parentRect = titlesBodyWrapper.getBoundingClientRect();
-                            const top = rect.top - parentRect.top + titlesBody.scrollTop;
+                            const top = rect.top - parentRect.top + scrollTop;
                             const height = rect.height;
                             const centerY = top + height / 2;
                             const right = rect.right - parentRect.left;
@@ -74600,7 +74631,6 @@ function sortSiCenterCustomerRows(table, columnIndex, direction) {
                         // \ubc84\ud2bc \ud14d\uc2a4\ud2b8 \uc5c5\ub370\uc774\ud2b8
                         const selectViewToggleBtn = document.getElementById('select-view-toggle-btn');
                         if (selectViewToggleBtn) {
-                            selectViewToggleBtn.textContent = '\uc120\ud0dd \ubcf4\uae30';
                             selectViewToggleBtn.classList.remove('select-view-partial-active');
                             selectViewToggleBtn.classList.remove('partial-active');
                         }
@@ -74635,6 +74665,9 @@ function sortSiCenterCustomerRows(table, columnIndex, direction) {
                     if (taskTypeFilter) taskTypeFilter.value = 'all';
                     if (progressFilter) progressFilter.value = 'all';
                     if (sortBy) sortBy.value = 'default';
+                    sortState.mode = 'default';
+                    sortState.direction = SORT_DIRECTIONS.DESC;
+                    updateSortDirectionIndicators();
                     if (searchInput) searchInput.value = '';
 
                     // Reset the other data/range filters before the existing single render.
@@ -74676,7 +74709,7 @@ function sortSiCenterCustomerRows(table, columnIndex, direction) {
                     }
 
                     // 6. \ubaa8\ub4e0 SELECT \uc694\uc18c \ucd08\uae30\ud654 (\ud55c \ubc88\uc5d0 \ucc98\ub9ac)
-                    const allSelects = document.querySelectorAll('select[id$="-filter"], select[id$="-filter-shortcut"]');
+                    const allSelects = document.querySelectorAll('#customFilterContainer select, select[id$="-filter"], select[id$="-filter-shortcut"]');
                     allSelects.forEach(select => {
                         if (!select.id.includes('clear') && select.querySelector('option[value="all"]')) {
                             select.value = 'all';
@@ -74696,6 +74729,8 @@ function sortSiCenterCustomerRows(table, columnIndex, direction) {
                     const phase2Time = performance.now();
                     updateShowChangesButtonState();
                     updateZoomButtonState();
+                    syncShortcutsFromOriginal();
+                    updateShortcutActiveStates();
                     console.log('[clearAllFilters] Phase 2 \uc644\ub8cc (\ud544\ud130 UI \ucd08\uae30\ud654):', (phase2Time - clickStartTime).toFixed(2), 'ms');
 
                     // \u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550
@@ -94280,6 +94315,10 @@ function showPendingSettlementModal(periodType, projects) {
                 },
 
                 // Get active filter keys
+                hasExcludedDisplayOptions: function () {
+                    return Object.keys(DISPLAY_OPTION_LABELS).some(key => GanttDisplayOptions[key] === false);
+                },
+
                 getActiveFilters: function () {
                     return Object.keys(DISPLAY_OPTION_LABELS).filter(k => GanttDisplayOptions[k]);
                 },
@@ -95009,7 +95048,7 @@ function showPendingSettlementModal(periodType, projects) {
                             GanttDisplayOptions[intent.optionKey] = nowChecked;
                         } else {
                             // [SINGLE-SELECT] Regular click: Deselect all others, keep this one checked
-                            Object.keys(GanttDisplayOptions).forEach(key => {
+                            Object.keys(DISPLAY_OPTION_LABELS).forEach(key => {
                                 GanttDisplayOptions[key] = (key === intent.optionKey);
                             });
 
@@ -107301,6 +107340,7 @@ function showPendingSettlementModal(periodType, projects) {
                 this.timer = null;
                 this.isWatching = false;
                 this.lastMarkerPosition = null;
+                this.renderedMarker = null;
                 this.isInitialized = false;
                 this.renderRaf = null;
                 this.renderEvents = ['gantt:dataChanged', 'gantt-rendered', 'gantt:rendered', 'render:complete', 'data:loaded', 'revision:applied'];
@@ -107398,17 +107438,27 @@ function showPendingSettlementModal(periodType, projects) {
 
             render() {
                 try {
-                    if (!this.canRender()) {
+                    const headerWrapper = document.querySelector(this.config.headerWrapperSelector);
+                    const ganttBody = document.querySelector(this.config.bodySelector);
+                    if (!this.canRender(headerWrapper, ganttBody)) {
+                        this.renderedMarker = null;
                         this.log('\ub80c\ub354\ub9c1 \ubd88\uac00: \ud544\uc218 \ub370\uc774\ud130 \ubd80\uc871');
                         return;
                     }
 
-                    this.clearExistingMarkers();
                     const position = this.calculateMarkerPosition();
+                    const rendered = this.renderedMarker;
+                    if (rendered && rendered.position === position && rendered.config === this.config &&
+                        rendered.marker.parentElement === headerWrapper && rendered.line.parentElement === ganttBody) {
+                        this.lastMarkerPosition = position;
+                        return;
+                    }
+                    this.clearExistingMarkers();
 
                     if (position !== null) {
-                        this.createHeaderMarker(position);
-                        this.createVerticalLine(position);
+                        const marker = this.createHeaderMarker(position, headerWrapper);
+                        const line = this.createVerticalLine(position, ganttBody);
+                        this.renderedMarker = { position, config: this.config, marker, line };
                         this.lastMarkerPosition = position;
                         this.log('\ub9c8\ucee4 \ub80c\ub354\ub9c1 \uc131\uacf5', `\uc704\uce58: ${Math.round(position)}px`);
                     } else {
@@ -107419,10 +107469,9 @@ function showPendingSettlementModal(periodType, projects) {
                 }
             }
 
-            canRender() {
+            canRender(headerWrapper = document.querySelector(this.config.headerWrapperSelector),
+                ganttBody = document.querySelector(this.config.bodySelector)) {
                 // 1. \ucee8\ud14c\uc774\ub108 \ud655\uc778
-                const headerWrapper = document.querySelector(this.config.headerWrapperSelector);
-                const ganttBody = document.querySelector(this.config.bodySelector);
                 if (!headerWrapper || !ganttBody) return false;
 
                 // 2. \uc804\uc5ed \ub0a0\uc9dc \uc788\uc73c\uba74 \uc0ac\uc6a9
@@ -107480,6 +107529,7 @@ function showPendingSettlementModal(periodType, projects) {
             }
 
             clearExistingMarkers() {
+                this.renderedMarker = null;
                 const selectors = ['.gantt-today-marker-final', '.gantt-today-line-final', '.gantt-today-marker-container'];
 
                 selectors.forEach(selector => {
@@ -107488,8 +107538,7 @@ function showPendingSettlementModal(periodType, projects) {
                 });
             }
 
-            createHeaderMarker(leftPosition) {
-                const headerWrapper = document.querySelector(this.config.headerWrapperSelector);
+            createHeaderMarker(leftPosition, headerWrapper = document.querySelector(this.config.headerWrapperSelector)) {
                 if (!headerWrapper) return;
 
                 // \uc704\uce58 \uae30\uc900\uc810 \uc124\uc815
@@ -107549,10 +107598,10 @@ function showPendingSettlementModal(periodType, projects) {
                         markerBox.style.transform = 'translate(-50%, -50%) scale(1)';
                     });
                 }
+                return markerBox;
             }
 
-            createVerticalLine(leftPosition) {
-                const ganttBody = document.querySelector(this.config.bodySelector);
+            createVerticalLine(leftPosition, ganttBody = document.querySelector(this.config.bodySelector)) {
                 if (!ganttBody) return;
 
                 // \uae30\uc874 \uc120 \uc0ad\uc81c
@@ -107575,6 +107624,7 @@ function showPendingSettlementModal(periodType, projects) {
                 `;
 
                 ganttBody.appendChild(line);
+                return line;
             }
 
             debounceRender() {
@@ -131965,7 +132015,9 @@ window.openAddNewProjectModal = function(editProject) {
             function onWebSaveClick(event) {
                 event.preventDefault();
                 event.stopPropagation();
-                executeRemoteSync({ forceSave: true, userInitiated: true });
+                executeRemoteSync({ forceSave: true, userInitiated: true }).catch(function (error) {
+                    notify('웹 저장 실패: ' + formatWebSaveFailureMessage(error), 'error', 4500);
+                });
             }
 
             function createWebSaveButton(id) {
@@ -137454,10 +137506,11 @@ window.openAddNewProjectModal = function(editProject) {
                 var itemOpen = projectView.classList.contains('open') &&
                     !projectView.classList.contains('schedule-header-collapsed');
                 var titleOpen = title.getAttribute('aria-expanded') === 'true';
+                if (!itemOpen || !titleOpen) return false;
                 var panelDisplay = '';
                 try { panelDisplay = window.getComputedStyle(panel).display; } catch (e) { panelDisplay = panel.style.display || ''; }
 
-                return itemOpen && titleOpen && panelDisplay !== 'none';
+                return panelDisplay !== 'none';
             }
 
             function syncSchedulePanelHeight(legendNeeded) {
