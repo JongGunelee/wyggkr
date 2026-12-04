@@ -152628,6 +152628,10 @@ window.openAddNewProjectModal = function(editProject) {
       annotationDragPos: {},    // { [annId]: { rx, ry } } normalized plot coords for dragged canvas labels
       legendCollapsed: false,   // right/bottom legend panel collapse state (default false = fully expanded!)
       headerCollapsed: false,
+      zoomModeActive: false,    // benchmark area drag-zoom selection mode
+      zoomBox: null,            // { xMinPos, xMaxPos, yMinVal, yMaxVal } when zoomed
+      zoomPreview: null,        // { x1, y1, x2, y2 } transient canvas px rect during drag
+      labelPos: 'off',          // 'off' | 'auto' | 'top' | 'bottom' | 'left' | 'right'
       uploadedYears: {},        // user-uploaded CSV overrides { [year]: { execB, targetA, prevC } }
       githubCsvYears: {},       // auto-synced GitHub RawData/월별누적/{YYYY}년_(월별누적).csv data
       githubCsvSync: {          // live sync diagnostics (online/offline/years/errors)
@@ -152678,6 +152682,180 @@ window.openAddNewProjectModal = function(editProject) {
     let touchStartY = null;
     let activeDrag = null;
     let prevDocOverflow = null;
+    let toastTimer = null;
+    let shiftPriorCalcMode = null;
+    let keyboardBound = false;
+    let renderedPointLabelsCount = 0;
+
+    function showStatusToast(msg, tone, durationMs) {
+      const el = q('toast');
+      if (!el || !msg) return;
+      el.textContent = String(msg);
+      el.className = 'codex-hsc-toast visible' + (tone === 'success' ? ' is-success' : (tone === 'warn' ? ' is-warn' : ''));
+      if (!hostEl || !hostEl.shadowRoot) {
+        const bg = tone === 'success' ? 'rgba(6,95,70,0.95)' : (tone === 'warn' ? 'rgba(180,83,9,0.95)' : 'rgba(15,23,42,0.92)');
+        el.style.cssText = `position:absolute;left:50%;bottom:24px;transform:translateX(-50%);z-index:36;display:inline-flex;align-items:center;padding:4px 10px;border-radius:999px;background:${bg};color:#f8fafc;border:1px solid rgba(148,163,184,0.45);font-size:10.5px;font-weight:700;pointer-events:none;white-space:nowrap;max-width:calc(100% - 16px);overflow:hidden;text-overflow:ellipsis;box-shadow:0 6px 16px rgba(15,23,42,0.28);`;
+      }
+      if (toastTimer) clearTimeout(toastTimer);
+      toastTimer = setTimeout(() => {
+        const t = q('toast');
+        if (t) {
+          t.classList.remove('visible', 'is-success', 'is-warn');
+          if (!hostEl || !hostEl.shadowRoot) t.style.display = 'none';
+        }
+        toastTimer = null;
+      }, durationMs || 2600);
+    }
+
+    function resetZoom(silent) {
+      const had = !!(state.zoomBox || state.zoomModeActive || state.zoomPreview);
+      state.zoomBox = null;
+      state.zoomModeActive = false;
+      state.zoomPreview = null;
+      const canvas = q('canvas');
+      if (canvas) canvas.style.cursor = 'default';
+      if (!had) return;
+      lastRenderSig = '';
+      state.dirty = true;
+      renderNow(true);
+      if (!silent) showStatusToast('그래프 영역 확대가 원복되었습니다.', 'info', 2000);
+    }
+
+    function applyZoomFromPixels(x1, y1, x2, y2) {
+      const m = lastPlotMetrics;
+      const model = state.lastModel;
+      if (!m || !model || model.dataGated) { resetZoom(true); return; }
+      const pxMin = Math.max(m.padL, Math.min(m.padL + m.plotW, Math.min(x1, x2)));
+      const pxMax = Math.max(m.padL, Math.min(m.padL + m.plotW, Math.max(x1, x2)));
+      const pyMin = Math.max(m.padT, Math.min(m.padT + m.plotH, Math.min(y1, y2)));
+      const pyMax = Math.max(m.padT, Math.min(m.padT + m.plotH, Math.max(y1, y2)));
+      const dragW = pxMax - pxMin;
+      const dragH = pyMax - pyMin;
+      if (dragW < 10 && dragH < 10) {
+        state.zoomPreview = null;
+        if (state.lastModel && !state.lastModel.dataGated) renderSvgChart(state.lastModel);
+        showStatusToast('확대할 영역을 조금 더 넓게 드래그하세요.', 'warn', 2000);
+        return;
+      }
+
+      const curXMin = m.xMinPos;
+      const curXMax = m.xMaxPos;
+      const curXSpan = Math.max(0.5, curXMax - curXMin);
+      const curYMin = m.yMinVal;
+      const curYMax = m.yMaxVal;
+      const curYSpan = Math.max(1, curYMax - curYMin);
+
+      let nextXMin = dragW >= 10 ? curXMin + ((pxMin - m.padL) / m.plotW) * curXSpan : curXMin;
+      let nextXMax = dragW >= 10 ? curXMin + ((pxMax - m.padL) / m.plotW) * curXSpan : curXMax;
+      const maxColPos = Math.max(1, m.nCols - 1);
+      nextXMin = Math.max(0, Math.min(maxColPos, nextXMin));
+      nextXMax = Math.max(0, Math.min(maxColPos, nextXMax));
+      if (nextXMax - nextXMin < 0.6) {
+        const mid = (nextXMin + nextXMax) / 2;
+        nextXMin = Math.max(0, mid - 0.5);
+        nextXMax = Math.min(maxColPos, nextXMin + 1);
+      }
+
+      let nextYMax = curYMax - ((pyMin - m.padT) / m.plotH) * curYSpan;
+      let nextYMin = curYMax - ((pyMax - m.padT) / m.plotH) * curYSpan;
+
+      // If user dragged primarily horizontally (flat strip), auto-fit Y range to visible data points inside X span!
+      if (dragH < 14) {
+        let dMin = Infinity, dMax = -Infinity;
+        const visIdx = getVisibleMonthIndices();
+        for (let s = 0; s < model.series.length; s++) {
+          const ds = model.series[s];
+          if (ds.hidden) continue;
+          for (let pos = 0; pos < visIdx.length; pos++) {
+            if (pos < nextXMin - 0.1 || pos > nextXMax + 0.1) continue;
+            const v = ds.data[visIdx[pos]];
+            if (v !== null && v !== undefined && Number.isFinite(v)) {
+              if (v < dMin) dMin = v;
+              if (v > dMax) dMax = v;
+            }
+          }
+        }
+        if (Number.isFinite(dMin) && Number.isFinite(dMax)) {
+          const pad = Math.max(1000000, (dMax - dMin) * 0.15);
+          nextYMin = Math.max(0, dMin - pad);
+          nextYMax = dMax + pad;
+        } else {
+          nextYMin = curYMin;
+          nextYMax = curYMax;
+        }
+      }
+      nextYMin = Math.max(0, nextYMin);
+      if (nextYMax - nextYMin < Math.max(1000000, curYSpan * 0.04)) {
+        const midY = (nextYMin + nextYMax) / 2;
+        const half = Math.max(500000, curYSpan * 0.04);
+        nextYMin = Math.max(0, midY - half);
+        nextYMax = nextYMin + half * 2;
+      }
+
+      state.zoomBox = {
+        xMinPos: Number(nextXMin.toFixed(4)),
+        xMaxPos: Number(nextXMax.toFixed(4)),
+        yMinVal: Math.round(nextYMin),
+        yMaxVal: Math.round(nextYMax)
+      };
+      state.zoomModeActive = false;
+      state.zoomPreview = null;
+      hideAvgToolbar();
+      hideTooltip(true);
+      lastRenderSig = '';
+      state.dirty = true;
+      renderNow(true);
+      showStatusToast("영역 확대 완료 · '확대 원복' 또는 ESC로 복원", 'success', 2600);
+    }
+
+    function onGlobalChartKeyDown(evt) {
+      if (!evt || state.hidden || !bootReleased) return;
+      const ae = document.activeElement;
+      if (ae && ['INPUT', 'TEXTAREA', 'SELECT'].includes(ae.tagName)) return;
+      if (uiRoot && uiRoot.querySelector('.codex-hsc-target-dialog[open]')) return;
+      if (evt.key === 'Escape') {
+        if (state.zoomModeActive || state.zoomBox) {
+          evt.preventDefault();
+          resetZoom(false);
+          return;
+        }
+        if (state.facetMenuOpen) {
+          evt.preventDefault();
+          state.facetMenuOpen = false;
+          renderNow(true);
+          return;
+        }
+        if (state.fullscreen) {
+          evt.preventDefault();
+          setFullscreen(false);
+          return;
+        }
+      }
+      if (evt.key === 'Shift' && !evt.repeat) {
+        if (shiftPriorCalcMode === null && state.calcMode !== 'diff') {
+          shiftPriorCalcMode = state.calcMode;
+          state.calcMode = 'diff';
+          renderNow(true);
+        }
+      } else if (evt.key === 'Control' && !evt.repeat && !evt.shiftKey) {
+        if (state.calcMode !== 'sum') {
+          state.calcMode = 'sum';
+          renderNow(true);
+        }
+      }
+    }
+
+    function onGlobalChartKeyUp(evt) {
+      if (!evt || evt.key !== 'Shift') return;
+      if (shiftPriorCalcMode !== null) {
+        const restore = shiftPriorCalcMode;
+        shiftPriorCalcMode = null;
+        if (!state.hidden && state.calcMode !== restore) {
+          state.calcMode = restore;
+          renderNow(true);
+        }
+      }
+    }
 
     function onFullscreenKeyDown(evt) {
       if (evt && evt.key === 'Escape' && state.fullscreen && !uiRoot?.querySelector('.codex-hsc-target-dialog[open]')) {
@@ -155281,7 +155459,7 @@ window.openAddNewProjectModal = function(editProject) {
       return String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
     }
 
-    const SHADOW_CSS = ".codex-hsc-root {\n  box-sizing: border-box;\n  position: relative;\n  display: flex;\n  flex-direction: row;\n  flex: 1 1 auto;\n  min-height: 0;\n  width: 100%;\n  height: 100%;\n}\n.codex-hsc-left-col, .codex-hsc-topbar, .codex-hsc-drawer, .codex-hsc-kpi-strip, .codex-hsc-kpi, .codex-hsc-hud, .codex-hsc-stage, .codex-hsc-side, .codex-hsc-svg-wrap, .codex-hsc-vertical-table, .codex-hsc-vhead, .codex-hsc-scrubber, .codex-hsc-table-panel, .codex-hsc-tooltip, .codex-hsc-calc-banner, .codex-hsc-avg-toolbar, .codex-hsc-recon-pill, .codex-hsc-expand-btn, .codex-hsc-facet-menu, .codex-hsc-facet-trigger, .codex-hsc-facet-dims, .codex-hsc-facet-items {\n  box-sizing: border-box;\n}\n.codex-hsc-topbar {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: 8px;\n  padding: 7px 14px;\n  background: #ffffff;\n  border-bottom: 1px solid #e2e8f0;\n  flex-wrap: wrap;\n  flex-shrink: 0;\n}\n.codex-hsc-root.is-fullscreen .codex-hsc-topbar {\n  padding: 8px 16px;\n}\n.codex-hsc-root.is-fullscreen .codex-hsc-side {\n  flex: 0 0 212px;\n  width: 212px;\n  padding: 12px;\n}\n/* Full-height 2-column Desktop layout: Left Column (Topbar + Drawer + KPI + Stage + Table) | Right Full-Height Legend Column */\n.codex-hsc-left-col {\n  display: flex;\n  flex-direction: column;\n  flex: 1 1 0%;\n  min-width: 0;\n  min-height: 0;\n  height: 100%;\n  overflow: hidden;\n  background: #ffffff;\n}\n.codex-hsc-title-wrap {\n  display: flex;\n  align-items: center;\n  gap: 7px;\n  min-width: 0;\n  flex-wrap: wrap;\n}\n.codex-hsc-expand-btn {\n  appearance: none;\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n  width: 22px;\n  height: 22px;\n  padding: 0;\n  border-radius: 50%;\n  border: 1.5px solid #1a237e;\n  background: #ffffff;\n  color: #1a237e;\n  font-size: 15px;\n  font-weight: 800;\n  line-height: 1;\n  cursor: pointer;\n  flex-shrink: 0;\n  transition: background-color 0.14s ease, color 0.14s ease, transform 0.12s ease;\n}\n.codex-hsc-expand-btn:hover {\n  background: #eef2ff;\n  transform: scale(1.06);\n}\n.codex-hsc-expand-btn.is-expanded {\n  background: #1a237e;\n  color: #ffffff;\n  border-color: #1a237e;\n}\n.codex-hsc-expand-btn.is-expanded:hover {\n  background: #283593;\n}\n.codex-hsc-title {\n  margin: 0;\n  font-size: 14.5px;\n  font-weight: 800;\n  color: #1a237e;\n  letter-spacing: -0.02em;\n  white-space: nowrap;\n}\n.codex-hsc-badge {\n  display: inline-flex;\n  align-items: center;\n  padding: 2px 8px;\n  border-radius: 999px;\n  font-size: 11px;\n  font-weight: 700;\n  background: #eef2ff;\n  color: #1e3a8a;\n  border: 1px solid #c7d2fe;\n  white-space: nowrap;\n}\n.codex-hsc-badge.is-gated {\n  background: #fef3c7;\n  color: #92400e;\n  border-color: #fcd34d;\n}\n.codex-hsc-mode-note {\n  display: none;\n  align-items: center;\n  padding: 2px 8px;\n  border-radius: 999px;\n  font-size: 10.5px;\n  font-weight: 700;\n  background: #eff6ff;\n  color: #1d4ed8;\n  border: 1px solid #bfdbfe;\n  white-space: nowrap;\n}\n.codex-hsc-mode-note.visible {\n  display: inline-flex;\n}\n.codex-hsc-quick-actions {\n  display: flex;\n  align-items: center;\n  gap: 6px;\n  flex-wrap: wrap;\n}\n.codex-hsc-seg {\n  display: inline-flex;\n  align-items: center;\n  background: #f1f5f9;\n  border: 1px solid #cbd5e1;\n  border-radius: 8px;\n  padding: 2px;\n  gap: 2px;\n}\n.codex-hsc-seg button,\n.codex-hsc-btn {\n  appearance: none;\n  border: 1px solid transparent;\n  background: transparent;\n  color: #334155;\n  font-size: 12px;\n  font-weight: 700;\n  padding: 4px 9px;\n  border-radius: 6px;\n  cursor: pointer;\n  line-height: 1.2;\n  white-space: nowrap;\n  transition: background-color 0.15s ease, color 0.15s ease, border-color 0.15s ease;\n}\n.codex-hsc-seg button:hover,\n.codex-hsc-btn:hover {\n  background: #e2e8f0;\n  color: #0f172a;\n}\n.codex-hsc-seg button.active {\n  background: #1a237e;\n  color: #ffffff;\n  box-shadow: 0 1px 2px rgba(26, 35, 126, 0.28);\n}\n.codex-hsc-btn {\n  background: #f8fafc;\n  border-color: #cbd5e1;\n}\n.codex-hsc-btn-navy {\n  background: #1a237e;\n  color: #ffffff;\n  border-color: #1a237e;\n}\n.codex-hsc-btn-navy:hover {\n  background: #283593;\n  color: #ffffff;\n}\n.codex-hsc-legend-reopen {\n  display: none;\n  align-items: center;\n  gap: 3px;\n  background: #eef2ff;\n  color: #1e3a8a;\n  border-color: #a5b4fc;\n}\n.codex-hsc-legend-reopen:hover {\n  background: #e0e7ff;\n  color: #1a237e;\n  border-color: #818cf8;\n}\n.codex-hsc-root.is-legend-collapsed .codex-hsc-legend-reopen {\n  display: inline-flex;\n}\n.codex-hsc-root.is-legend-collapsed:not(.is-fullscreen) .codex-hsc-left-col {\n  padding-right: 10px;\n}\n.codex-hsc-drawer {\n  display: none;\n  flex-direction: column;\n  gap: 7px;\n  padding: 8px 14px;\n  background: #1a237e;\n  color: #ffffff;\n  border-bottom: 1px solid #283593;\n  flex-shrink: 0;\n}\n.codex-hsc-drawer.open {\n  display: flex;\n}\n.codex-hsc-drawer-row {\n  display: flex;\n  align-items: center;\n  gap: 7px;\n  flex-wrap: wrap;\n}\n.codex-hsc-drawer-label {\n  font-size: 11.5px;\n  font-weight: 800;\n  color: #c7d2fe;\n  white-space: nowrap;\n}\n.codex-hsc-drawer select {\n  padding: 3px 8px;\n  font-size: 12px;\n  font-weight: 700;\n  border-radius: 6px;\n  border: 1px solid #94a3b8;\n  background: #ffffff;\n  color: #0f172a;\n}\n.codex-hsc-drawer .codex-hsc-chip {\n  appearance: none;\n  border: 1px solid rgba(255, 255, 255, 0.32);\n  background: rgba(255, 255, 255, 0.12);\n  color: #ffffff;\n  font-size: 11.5px;\n  font-weight: 700;\n  padding: 3px 8px;\n  border-radius: 6px;\n  cursor: pointer;\n  white-space: nowrap;\n}\n.codex-hsc-drawer .codex-hsc-chip:hover {\n  background: rgba(255, 255, 255, 0.22);\n}\n.codex-hsc-drawer .codex-hsc-chip.active {\n  background: #fbbf24;\n  color: #0f172a;\n  border-color: #f59e0b;\n}\n.codex-hsc-drawer .codex-hsc-chip.series-off {\n  opacity: 0.48;\n  text-decoration: line-through;\n}\n/* Hierarchical Multi-Select Faceted Dropdown ('구분 작업:') */\n.codex-hsc-facet-wrap {\n  display: inline-flex;\n  align-items: center;\n  gap: 5px;\n  max-width: 100%;\n}\n.codex-hsc-facet-trigger {\n  appearance: none;\n  display: inline-flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: 8px;\n  min-width: 138px;\n  max-width: 280px;\n  padding: 3.5px 9px;\n  border-radius: 7px;\n  border: 1.5px solid #fbbf24;\n  background: #ffffff;\n  color: #0f172a;\n  font-size: 11.5px;\n  font-weight: 800;\n  cursor: pointer;\n  line-height: 1.25;\n  white-space: nowrap;\n  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.22);\n}\n.codex-hsc-facet-trigger:hover {\n  background: #fefce8;\n}\n.codex-hsc-facet-trigger.has-filter {\n  background: #fef3c7;\n  border-color: #f59e0b;\n  color: #78350f;\n}\n.codex-hsc-facet-trigger-txt {\n  overflow: hidden;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n}\n.codex-hsc-facet-caret {\n  font-size: 10px;\n  opacity: 0.78;\n  flex-shrink: 0;\n}\n.codex-hsc-facet-menu {\n  position: absolute;\n  top: 104px;\n  left: 14px;\n  z-index: 48;\n  width: 610px;\n  min-width: 340px;\n  min-height: 230px;\n  max-width: calc(100% - 20px);\n  max-height: calc(100% - 16px);\n  height: 315px;\n  display: none;\n  flex-direction: column;\n  background: #ffffff;\n  color: #0f172a;\n  border: 1.5px solid #1a237e;\n  border-radius: 11px;\n  box-shadow: 0 16px 38px rgba(15, 23, 42, 0.36);\n  overflow: hidden;\n  pointer-events: auto;\n  user-select: none;\n}\n.codex-hsc-facet-menu.open {\n  display: flex;\n}\n.codex-hsc-facet-menu.is-dragging {\n  box-shadow: 0 22px 46px rgba(15, 23, 42, 0.45);\n  opacity: 0.97;\n}\n.codex-hsc-facet-head {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: 8px;\n  padding: 7px 10px;\n  background: #eef2ff;\n  border-bottom: 1px solid #c7d2fe;\n  flex-wrap: wrap;\n  flex-shrink: 0;\n  cursor: grab;\n  touch-action: none;\n}\n.codex-hsc-facet-menu.is-dragging .codex-hsc-facet-head {\n  cursor: grabbing;\n}\n.codex-hsc-facet-dims-head {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: 4px;\n  padding: 2px 4px 5px 4px;\n  border-bottom: 1px dashed #cbd5e1;\n  margin-bottom: 3px;\n  font-size: 10.5px;\n  font-weight: 800;\n  color: #334155;\n  flex-shrink: 0;\n}\n.codex-hsc-facet-mini-acts {\n  display: inline-flex;\n  align-items: center;\n  gap: 3px;\n  flex-shrink: 0;\n}\n.codex-hsc-facet-mini-btn {\n  appearance: none;\n  border: 1px solid #cbd5e1;\n  background: #ffffff;\n  color: #1e3a8a;\n  font-size: 9.5px;\n  font-weight: 800;\n  padding: 1.5px 5px;\n  border-radius: 5px;\n  cursor: pointer;\n  line-height: 1.2;\n  white-space: nowrap;\n}\n.codex-hsc-facet-mini-btn:hover {\n  background: #e0e7ff;\n  border-color: #818cf8;\n}\n.codex-hsc-facet-resize-handle {\n  position: absolute;\n  right: 0;\n  bottom: 0;\n  width: 18px;\n  height: 18px;\n  cursor: nwse-resize;\n  touch-action: none;\n  z-index: 4;\n  background: linear-gradient(135deg, transparent 42%, #94a3b8 42%, #94a3b8 52%, transparent 52%, transparent 66%, #64748b 66%, #64748b 76%, transparent 76%);\n  border-bottom-right-radius: 9px;\n}\n.codex-hsc-facet-resize-handle:hover {\n  background: linear-gradient(135deg, transparent 42%, #4f46e5 42%, #4f46e5 52%, transparent 52%, transparent 66%, #1a237e 66%, #1a237e 76%, transparent 76%);\n}\n.codex-hsc-facet-head-left {\n  display: flex;\n  align-items: center;\n  gap: 6px;\n  flex-wrap: wrap;\n}\n.codex-hsc-facet-all-btn {\n  appearance: none;\n  border: 1px solid #4338ca;\n  background: #ffffff;\n  color: #1e3a8a;\n  font-size: 11px;\n  font-weight: 800;\n  padding: 2.5px 8px;\n  border-radius: 6px;\n  cursor: pointer;\n  white-space: nowrap;\n}\n.codex-hsc-facet-all-btn.active {\n  background: #1a237e;\n  color: #ffffff;\n}\n.codex-hsc-facet-summary {\n  font-size: 11px;\n  font-weight: 700;\n  color: #334155;\n  white-space: nowrap;\n}\n.codex-hsc-facet-search {\n  flex: 1 1 130px;\n  min-width: 110px;\n  max-width: 190px;\n  height: 24px;\n  padding: 2px 8px;\n  border: 1px solid #cbd5e1;\n  border-radius: 6px;\n  font-size: 11px;\n  color: #0f172a;\n  background: #ffffff;\n  outline: none;\n}\n.codex-hsc-facet-search:focus {\n  border-color: #1a237e;\n}\n.codex-hsc-facet-close {\n  appearance: none;\n  border: 1px solid #cbd5e1;\n  background: #ffffff;\n  color: #334155;\n  font-size: 11px;\n  font-weight: 800;\n  padding: 2.5px 8px;\n  border-radius: 6px;\n  cursor: pointer;\n  white-space: nowrap;\n}\n.codex-hsc-facet-close:hover {\n  background: #e2e8f0;\n}\n.codex-hsc-facet-selected-bar {\n  display: none;\n  align-items: center;\n  gap: 4px;\n  flex-wrap: wrap;\n  padding: 5px 10px;\n  background: #fffbeb;\n  border-bottom: 1px solid #fde68a;\n  max-height: 62px;\n  overflow-y: auto;\n  flex-shrink: 0;\n}\n.codex-hsc-facet-selected-bar.visible {\n  display: flex;\n}\n.codex-hsc-facet-tag {\n  appearance: none;\n  display: inline-flex;\n  align-items: center;\n  gap: 4px;\n  padding: 1.5px 7px;\n  border-radius: 999px;\n  border: 1px solid #f59e0b;\n  background: #fef3c7;\n  color: #78350f;\n  font-size: 10.5px;\n  font-weight: 700;\n  cursor: pointer;\n  max-width: 240px;\n}\n.codex-hsc-facet-tag span {\n  overflow: hidden;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n}\n.codex-hsc-facet-body {\n  display: flex;\n  flex-direction: row;\n  flex: 1 1 0%;\n  min-height: 170px;\n  overflow: hidden;\n}\n.codex-hsc-facet-dims {\n  flex: 0 0 184px;\n  width: 184px;\n  background: #f8fafc;\n  border-right: 1px solid #e2e8f0;\n  overflow-y: auto;\n  padding: 5px;\n  display: flex;\n  flex-direction: column;\n  gap: 3px;\n}\n.codex-hsc-facet-dim-row {\n  display: flex;\n  align-items: center;\n  gap: 5px;\n  padding: 4px 6px;\n  border-radius: 7px;\n  border: 1px solid transparent;\n  background: transparent;\n  transition: background-color 0.12s ease;\n}\n.codex-hsc-facet-dim-row:hover:not(.is-disabled) {\n  background: #e2e8f0;\n}\n.codex-hsc-facet-dim-row.is-focused {\n  background: #e0e7ff;\n  border-color: #a5b4fc;\n}\n.codex-hsc-facet-dim-row.is-disabled {\n  opacity: 0.36;\n  cursor: not-allowed;\n}\n.codex-hsc-facet-dim-cb {\n  width: 14px;\n  height: 14px;\n  margin: 0;\n  cursor: pointer;\n  accent-color: #1a237e;\n  flex-shrink: 0;\n}\n.codex-hsc-facet-dim-row.is-disabled .codex-hsc-facet-dim-cb {\n  cursor: not-allowed;\n}\n.codex-hsc-facet-dim-btn {\n  appearance: none;\n  border: none;\n  background: transparent;\n  flex: 1 1 auto;\n  min-width: 0;\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: 4px;\n  padding: 0;\n  color: #1e293b;\n  font-size: 11.5px;\n  font-weight: 700;\n  cursor: pointer;\n  text-align: left;\n}\n.codex-hsc-facet-dim-row.is-disabled .codex-hsc-facet-dim-btn {\n  color: #94a3b8;\n  cursor: not-allowed;\n}\n.codex-hsc-facet-dim-cnt {\n  font-size: 10px;\n  font-weight: 800;\n  padding: 0.5px 5px;\n  border-radius: 999px;\n  background: #e2e8f0;\n  color: #475569;\n  flex-shrink: 0;\n}\n.codex-hsc-facet-dim-cnt.has-sel {\n  background: #1a237e;\n  color: #ffffff;\n}\n.codex-hsc-facet-items {\n  flex: 1 1 0%;\n  min-width: 0;\n  overflow-y: auto;\n  padding: 6px 8px;\n  display: flex;\n  flex-direction: column;\n  gap: 3px;\n  background: #ffffff;\n}\n.codex-hsc-facet-items-head {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: 6px;\n  padding: 2px 4px 5px 4px;\n  border-bottom: 1px dashed #cbd5e1;\n  margin-bottom: 2px;\n  font-size: 11px;\n  font-weight: 800;\n  color: #1e3a8a;\n}\n.codex-hsc-facet-item {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: 8px;\n  padding: 4.5px 7px;\n  border-radius: 6px;\n  border: 1px solid #f1f5f9;\n  background: #ffffff;\n  font-size: 11.5px;\n  color: #1e293b;\n  cursor: pointer;\n  transition: background-color 0.1s ease, border-color 0.1s ease;\n}\n.codex-hsc-facet-item:hover:not(.is-disabled) {\n  background: #f8fafc;\n  border-color: #cbd5e1;\n}\n.codex-hsc-facet-item.is-selected {\n  background: #eef2ff;\n  border-color: #818cf8;\n  color: #1e1b4b;\n  font-weight: 700;\n}\n.codex-hsc-facet-item.is-disabled {\n  opacity: 0.36;\n  color: #94a3b8;\n  background: #f8fafc;\n  border-color: #f1f5f9;\n  cursor: not-allowed;\n  pointer-events: none;\n}\n.codex-hsc-facet-item-left {\n  display: flex;\n  align-items: center;\n  gap: 6px;\n  min-width: 0;\n  flex: 1 1 auto;\n}\n.codex-hsc-facet-item-left input {\n  width: 14px;\n  height: 14px;\n  margin: 0;\n  accent-color: #1a237e;\n  flex-shrink: 0;\n}\n.codex-hsc-facet-item-name {\n  overflow: hidden;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n}\n.codex-hsc-facet-item-meta {\n  font-size: 10.5px;\n  font-weight: 700;\n  color: #475569;\n  white-space: nowrap;\n  font-variant-numeric: tabular-nums;\n  flex-shrink: 0;\n}\n.codex-hsc-facet-item.is-disabled .codex-hsc-facet-item-meta {\n  color: #94a3b8;\n  font-weight: 600;\n}\n.codex-hsc-facet-foot {\n  padding: 5px 10px;\n  background: #f8fafc;\n  border-top: 1px solid #e2e8f0;\n  font-size: 10px;\n  font-weight: 600;\n  color: #64748b;\n  word-break: keep-all;\n  flex-shrink: 0;\n}\n.codex-hsc-kpi-strip {\n  display: grid;\n  grid-template-columns: repeat(4, minmax(0, 1fr));\n  gap: 8px;\n  padding: 7px 14px;\n  background: #f8fafc;\n  border-bottom: 1px solid #e2e8f0;\n  flex-shrink: 0;\n}\n.codex-hsc-kpi {\n  background: #ffffff;\n  border: 1px solid #e2e8f0;\n  border-radius: 8px;\n  padding: 5px 10px;\n  min-width: 0;\n}\n.codex-hsc-kpi-label {\n  font-size: 11px;\n  font-weight: 700;\n  color: #64748b;\n  white-space: nowrap;\n  overflow: hidden;\n  text-overflow: ellipsis;\n}\n.codex-hsc-kpi-val {\n  font-size: 14px;\n  font-weight: 800;\n  color: #0f172a;\n  margin-top: 1px;\n  white-space: nowrap;\n  overflow: hidden;\n  text-overflow: ellipsis;\n}\n.codex-hsc-kpi-val.accent-red { color: #dc2626; }\n.codex-hsc-kpi-val.accent-blue { color: #1d4ed8; }\n.codex-hsc-kpi-val.accent-amber { color: #b45309; }\n.codex-hsc-kpi-val.accent-muted { color: #94a3b8; }\n.codex-hsc-kpi-sub {\n  font-size: 10.5px;\n  color: #64748b;\n  margin-top: 1px;\n  white-space: nowrap;\n  overflow: hidden;\n  text-overflow: ellipsis;\n}\n.codex-hsc-hud {\n  display: none;\n  align-items: center;\n  justify-content: space-between;\n  gap: 6px;\n  padding: 4px 10px;\n  background: #eff6ff;\n  border-bottom: 1px solid #bfdbfe;\n  font-size: 11.5px;\n  font-weight: 700;\n  color: #1e3a8a;\n  min-height: 26px;\n  flex-wrap: wrap;\n  flex-shrink: 0;\n}\n.codex-hsc-hud-month {\n  background: #1a237e;\n  color: #ffffff;\n  padding: 1.5px 7px;\n  border-radius: 999px;\n  font-size: 10.5px;\n  white-space: nowrap;\n}\n.codex-hsc-hud-vals {\n  display: flex;\n  align-items: center;\n  gap: 8px;\n  flex-wrap: wrap;\n  min-width: 0;\n}\n.codex-hsc-stage {\n  position: relative;\n  flex: 1 1 0%;\n  min-width: 0;\n  min-height: 0;\n  height: 100%;\n  background: #ffffff;\n  overflow: hidden;\n  display: flex;\n  flex-direction: column;\n}\n.codex-hsc-topbar[hidden], .codex-hsc-kpi-strip[hidden], .codex-hsc-stage-tools button[hidden] {\n  display: none;\n}\n.codex-hsc-stage-tools {\n  position: absolute;\n  top: 2px;\n  left: 4px;\n  z-index: 4;\n  display: flex;\n  align-items: center;\n  gap: 5px;\n}\n.codex-hsc-stage-tools.is-table {\n  position: relative;\n  inset: auto;\n  padding: 2px 4px;\n}\n.codex-hsc-svg-wrap {\n  width: 100%;\n  height: 100%;\n  flex: 1 1 0%;\n  min-height: 0;\n  position: relative;\n  touch-action: pan-y;\n}\n.codex-hsc-svg,\n.codex-hsc-canvas {\n  display: block;\n  width: 100%;\n  height: 100%;\n  user-select: none;\n}\n/* Full-Height Right Legend & Tools Column on Desktop (runs top-to-bottom, zero encroachment from topbar/KPIs!) */\n.codex-hsc-side {\n  flex: 0 0 226px;\n  width: 226px;\n  min-height: 0;\n  height: 100%;\n  display: flex;\n  flex-direction: column;\n  justify-content: space-between;\n  gap: 10px;\n  padding: 10px 46px 12px 12px;\n  background: #f8fafc;\n  border-left: 1px solid #e2e8f0;\n  overflow-y: auto;\n}\n.codex-hsc-side.is-collapsed {\n  display: none !important;\n}\n.codex-hsc-side-block {\n  display: flex;\n  flex-direction: column;\n  gap: 6px;\n}\n.codex-hsc-side-head {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: 6px;\n  border-bottom: 1px solid #e2e8f0;\n  padding-bottom: 5px;\n}\n.codex-hsc-side-heading {\n  font-size: 11px;\n  font-weight: 800;\n  color: #1e293b;\n  letter-spacing: -0.01em;\n  min-width: 0;\n  overflow: hidden;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n}\n.codex-hsc-side-toggle {\n  appearance: none;\n  display: inline-flex;\n  align-items: center;\n  gap: 2px;\n  padding: 1.5px 6px;\n  border-radius: 5px;\n  border: 1px solid #cbd5e1;\n  background: #ffffff;\n  color: #475569;\n  font-size: 10px;\n  font-weight: 800;\n  line-height: 1.25;\n  cursor: pointer;\n  white-space: nowrap;\n  flex-shrink: 0;\n  transition: background-color 0.14s ease, color 0.14s ease, border-color 0.14s ease;\n}\n.codex-hsc-side-toggle:hover {\n  background: #eef2ff;\n  color: #1e3a8a;\n  border-color: #818cf8;\n}\n.codex-hsc-side-note {\n  font-size: 10.5px;\n  line-height: 1.42;\n  color: #475569;\n  background: #eef2ff;\n  border: 1px solid #c7d2fe;\n  border-radius: 7px;\n  padding: 5px 7px;\n  word-break: keep-all;\n  overflow-wrap: break-word;\n}\n.codex-hsc-phrase {\n  display: inline-block;\n  white-space: nowrap;\n}\n.codex-hsc-fac-legend {\n  display: none;\n  flex-direction: column;\n  gap: 4px;\n  padding-top: 6px;\n  border-top: 1px dashed #cbd5e1;\n}\n.codex-hsc-fac-legend.visible {\n  display: flex;\n}\n.codex-hsc-fac-row {\n  display: flex;\n  align-items: center;\n  gap: 6px;\n  font-size: 11px;\n  font-weight: 700;\n  color: #334155;\n}\n.codex-hsc-fac-swatch {\n  display: inline-block;\n  width: 10px;\n  height: 10px;\n  border-radius: 2px;\n  flex-shrink: 0;\n}\n/* Proximity Single-Point Tooltip (Hover: non-blocking, Pinned: draggable!) */\n.codex-hsc-tooltip {\n  position: absolute;\n  z-index: 30;\n  min-width: 204px;\n  max-width: 290px;\n  background: rgba(15, 23, 42, 0.96);\n  color: #f8fafc;\n  border: 1.5px solid rgba(148, 163, 184, 0.4);\n  border-radius: 10px;\n  padding: 8px 11px;\n  font-size: 12px;\n  line-height: 1.45;\n  box-shadow: 0 10px 26px rgba(15, 23, 42, 0.32);\n  pointer-events: none !important;\n  display: none;\n  user-select: none;\n}\n.codex-hsc-tooltip.visible {\n  display: block;\n}\n.codex-hsc-tooltip.pinned {\n  pointer-events: auto !important;\n  border-color: #f87171;\n  box-shadow: 0 12px 28px rgba(15, 23, 42, 0.38);\n}\n.codex-hsc-tooltip.is-dragging,\n.codex-hsc-calc-banner.is-dragging {\n  box-shadow: 0 16px 34px rgba(15, 23, 42, 0.45);\n  opacity: 0.96;\n}\n.codex-hsc-tooltip-head {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: 8px;\n  font-weight: 800;\n  font-size: 12.5px;\n  color: #ffffff;\n  border-bottom: 1px solid rgba(255, 255, 255, 0.16);\n  padding-bottom: 4px;\n  margin-bottom: 5px;\n}\n.codex-hsc-tooltip.pinned .codex-hsc-tooltip-head {\n  cursor: grab;\n  touch-action: none;\n}\n.codex-hsc-tooltip.pinned.is-dragging .codex-hsc-tooltip-head {\n  cursor: grabbing;\n}\n.codex-hsc-drag-grip {\n  opacity: 0.72;\n  font-size: 12px;\n  margin-right: 4px;\n  letter-spacing: -1px;\n}\n.codex-hsc-root .codex-hsc-tooltip-close {\n  appearance: none !important;\n  border: none !important;\n  background: rgba(255, 255, 255, 0.22) !important;\n  color: #ffffff !important;\n  width: 20px !important;\n  height: 20px !important;\n  min-width: 20px !important;\n  padding: 0 !important;\n  border-radius: 50% !important;\n  font-size: 11px !important;\n  font-weight: 800 !important;\n  cursor: pointer !important;\n  line-height: 1 !important;\n  display: inline-flex !important;\n  align-items: center !important;\n  justify-content: center !important;\n  pointer-events: auto !important;\n}\n.codex-hsc-tooltip-row {\n  display: flex;\n  justify-content: space-between;\n  gap: 10px;\n  margin: 2px 0;\n}\n.codex-hsc-tooltip-kor {\n  font-size: 11px;\n  color: #fde68a;\n  margin: 1px 0 4px 0;\n}\n.codex-hsc-recon-ok {\n  margin-top: 5px;\n  padding-top: 4px;\n  border-top: 1px solid rgba(255, 255, 255, 0.16);\n  font-size: 10.5px;\n  font-weight: 700;\n  color: #86efac;\n  word-break: keep-all;\n  overflow-wrap: break-word;\n  display: flex;\n  flex-wrap: wrap;\n  column-gap: 4px;\n  row-gap: 1px;\n}\n.codex-hsc-recon-warn {\n  margin-top: 5px;\n  padding: 5px 7px;\n  border-radius: 7px;\n  background: rgba(245, 158, 11, 0.2);\n  border: 1px solid #fbbf24;\n  color: #fef3c7;\n  font-size: 11px;\n  line-height: 1.42;\n  word-break: keep-all;\n  overflow-wrap: break-word;\n}\n.codex-hsc-recon-warn strong {\n  color: #fde047;\n}\n/* Average-Line Hover Summary Toolbar */\n.codex-hsc-avg-toolbar {\n  position: absolute;\n  top: 8px;\n  left: 50%;\n  transform: translateX(-50%);\n  z-index: 28;\n  display: none;\n  align-items: center;\n  gap: 8px;\n  flex-wrap: wrap;\n  max-width: calc(100% - 24px);\n  padding: 6px 12px;\n  border-radius: 999px;\n  background: rgba(15, 23, 42, 0.94);\n  color: #f8fafc;\n  border: 1.5px solid #93c5fd;\n  box-shadow: 0 8px 22px rgba(15, 23, 42, 0.28);\n  font-size: 11.5px;\n  line-height: 1.3;\n  pointer-events: none;\n  white-space: nowrap;\n}\n.codex-hsc-avg-toolbar.visible {\n  display: inline-flex;\n}\n.codex-hsc-avg-tb-badge {\n  display: inline-flex;\n  align-items: center;\n  gap: 4px;\n  padding: 2px 8px;\n  border-radius: 999px;\n  font-weight: 800;\n  font-size: 11px;\n  color: #ffffff;\n}\n.codex-hsc-avg-tb-item {\n  display: inline-flex;\n  align-items: center;\n  gap: 4px;\n  color: #e2e8f0;\n  font-weight: 600;\n}\n.codex-hsc-avg-tb-item strong {\n  color: #fde68a;\n  font-weight: 800;\n}\n.codex-hsc-avg-tb-sep {\n  color: rgba(148, 163, 184, 0.55);\n}\n.codex-hsc-recon-pill {\n  display: flex;\n  flex-wrap: wrap;\n  align-items: center;\n  column-gap: 4px;\n  row-gap: 1px;\n  font-size: 10.5px;\n  font-weight: 700;\n  line-height: 1.4;\n  border-radius: 7px;\n  padding: 4px 7px;\n  border: 1px solid #bbf7d0;\n  background: #f0fdf4;\n  color: #166534;\n  word-break: keep-all;\n  overflow-wrap: break-word;\n}\n.codex-hsc-recon-pill.is-warn {\n  border-color: #f59e0b;\n  background: #fffbeb;\n  color: #92400e;\n}\n.codex-hsc-recon-pill.is-muted {\n  border-color: #cbd5e1;\n  background: #f1f5f9;\n  color: #64748b;\n}\n/* Proximity Draggable Multi-Point Sum/Diff & Multi-Year Comparison Popup */\n.codex-hsc-calc-banner {\n  position: absolute;\n  left: 12px;\n  top: 12px;\n  z-index: 32;\n  background: rgba(26, 35, 126, 0.96);\n  color: #ffffff;\n  border: 1.5px solid #fbbf24;\n  border-radius: 10px;\n  padding: 8px 11px;\n  font-size: 12px;\n  min-width: 230px;\n  max-width: 340px;\n  max-height: calc(100% - 16px);\n  overflow-y: auto;\n  box-shadow: 0 10px 26px rgba(15, 23, 42, 0.34);\n  display: none;\n  pointer-events: auto;\n  user-select: none;\n}\n.codex-hsc-calc-banner.visible {\n  display: block;\n}\n.codex-hsc-calc-banner.is-multi-year {\n  background: #ffffff;\n  color: #0f172a;\n  border: 2px solid #c62828;\n  min-width: 270px;\n  max-width: 375px;\n  padding: 0;\n}\n.codex-hsc-calc-head {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: 8px;\n  cursor: grab;\n  touch-action: none;\n  margin-bottom: 4px;\n}\n.codex-hsc-calc-banner.is-dragging .codex-hsc-calc-head {\n  cursor: grabbing;\n}\n.codex-hsc-calc-banner.is-multi-year .codex-hsc-calc-head {\n  background: #c62828;\n  color: #ffffff;\n  padding: 7px 10px;\n  margin-bottom: 0;\n  border-radius: 8px 8px 0 0;\n  font-size: 12px;\n  font-weight: 800;\n}\n.codex-hsc-my-body {\n  padding: 8px 10px;\n  display: flex;\n  flex-direction: column;\n  gap: 6px;\n  font-size: 11.5px;\n  line-height: 1.4;\n}\n.codex-hsc-my-tabs {\n  display: flex;\n  align-items: center;\n  gap: 4px;\n  flex-wrap: wrap;\n}\n.codex-hsc-my-tab {\n  appearance: none;\n  border: 1px solid #cbd5e1;\n  background: #f8fafc;\n  color: #334155;\n  font-size: 10.5px;\n  font-weight: 700;\n  padding: 2px 7px;\n  border-radius: 999px;\n  cursor: pointer;\n}\n.codex-hsc-my-tab.active {\n  background: #c62828;\n  color: #ffffff;\n  border-color: #c62828;\n}\n.codex-hsc-my-base {\n  background: #ffebee;\n  border: 1px solid #ef9a9a;\n  border-radius: 7px;\n  padding: 6px 8px;\n  color: #7f1d1d;\n}\n.codex-hsc-my-comp {\n  background: #e3f2fd;\n  border: 1px solid #90caf9;\n  border-radius: 7px;\n  padding: 6px 8px;\n  color: #0d47a1;\n}\n.codex-hsc-my-title {\n  font-weight: 800;\n  font-size: 11.5px;\n  margin-bottom: 2px;\n}\n.codex-hsc-my-line {\n  font-size: 11px;\n  margin: 1px 0;\n}\n.codex-hsc-my-diff-pos { color: #b91c1c; font-weight: 800; }\n.codex-hsc-my-diff-neg { color: #1d4ed8; font-weight: 800; }\n.codex-hsc-my-kor {\n  font-size: 10.5px;\n  color: #475569;\n  margin-top: 1px;\n}\n.codex-hsc-scrubber {\n  display: flex;\n  align-items: center;\n  gap: 8px;\n  padding: 4px 14px;\n  background: #f8fafc;\n  border-top: 1px solid #e2e8f0;\n  flex-shrink: 0;\n}\n.codex-hsc-scrubber-bar {\n  position: relative;\n  flex: 1 1 auto;\n  display: grid;\n  grid-template-columns: repeat(12, 1fr);\n  gap: 3px;\n  height: 20px;\n  align-items: end;\n  background: #e2e8f0;\n  border-radius: 6px;\n  padding: 2px 4px;\n  cursor: pointer;\n}\n.codex-hsc-scrubber-cell {\n  border-radius: 2px;\n  background: #94a3b8;\n  min-height: 3px;\n  transition: background-color 0.12s ease, opacity 0.12s ease;\n}\n.codex-hsc-scrubber-cell:hover {\n  opacity: 0.85;\n}\n.codex-hsc-scrubber-cell.in-win {\n  background: #ef4444;\n}\n.codex-hsc-scrubber-cell.is-sel {\n  outline: 1.5px solid #1a237e;\n}\n.codex-hsc-scrubber-range {\n  font-size: 10.5px;\n  font-weight: 700;\n  color: #475569;\n  white-space: nowrap;\n  flex-shrink: 0;\n}\n/* Vertical Table works on BOTH Desktop Fullscreen and Mobile Portrait */\n.codex-hsc-vertical-table {\n  display: none;\n  flex-direction: column;\n  gap: 3px;\n  padding: 6px 12px;\n  flex: 1 1 0%;\n  min-height: 0;\n  height: 100%;\n  overflow-y: auto;\n  background: #ffffff;\n}\n.codex-hsc-vertical-table.active {\n  display: flex;\n}\n.codex-hsc-vhead {\n  display: grid;\n  grid-template-columns: 44px 1fr 195px;\n  align-items: center;\n  gap: 10px;\n  padding: 3px 8px;\n  font-size: 11px;\n  font-weight: 800;\n  color: #475569;\n  background: #f1f5f9;\n  border-radius: 6px;\n  position: sticky;\n  top: 0;\n  z-index: 2;\n}\n.codex-hsc-vrow {\n  display: grid;\n  grid-template-columns: 44px 1fr 195px;\n  align-items: center;\n  gap: 10px;\n  padding: 2.5px 8px;\n  border-radius: 6px;\n  border: 1px solid #e2e8f0;\n  background: #f8fafc;\n  font-size: 11.5px;\n  cursor: pointer;\n}\n.codex-hsc-vrow:hover {\n  border-color: #94a3b8;\n  background: #f1f5f9;\n}\n.codex-hsc-vrow.is-now {\n  background: #fff1f2;\n  border-color: #fecdd3;\n}\n.codex-hsc-vbar-track {\n  height: 11px;\n  background: #e2e8f0;\n  border-radius: 999px;\n  overflow: hidden;\n  display: flex;\n}\n.codex-hsc-vbar-fill {\n  height: 100%;\n  background: #ef4444;\n  border-radius: 999px;\n}\n.codex-hsc-vbar-dorm { background: #2563eb; height: 100%; }\n.codex-hsc-vbar-house { background: #0d9488; height: 100%; }\n.codex-hsc-vbar-common { background: #94a3b8; height: 100%; }\n.codex-hsc-table-panel {\n  display: none;\n  border-top: 1px solid #cbd5e1;\n  background: #ffffff;\n  overflow-x: auto;\n  max-height: 175px;\n  flex-shrink: 0;\n}\n.codex-hsc-table-panel.open {\n  display: block;\n}\n.codex-hsc-table-panel table {\n  width: 100%;\n  border-collapse: collapse;\n  font-size: 11.5px;\n  white-space: nowrap;\n}\n.codex-hsc-table-panel th,\n.codex-hsc-table-panel td {\n  border: 1px solid #e2e8f0;\n  padding: 4px 7px;\n  text-align: right;\n}\n.codex-hsc-table-panel th:first-child,\n.codex-hsc-table-panel td:first-child {\n  text-align: left;\n  position: sticky;\n  left: 0;\n  background: #f8fafc;\n  font-weight: 700;\n}\n.codex-hsc-interaction-hint {\n  min-width: 0;\n  font-size: 10px;\n  line-height: 1.38;\n  color: #e0e7ff;\n  font-weight: 500;\n  word-break: keep-all;\n  overflow-wrap: anywhere;\n}\n.codex-hsc-legend {\n  display: flex;\n  flex-direction: column;\n  align-items: stretch;\n  gap: 4px;\n  font-size: 12px;\n  font-weight: 700;\n  color: #334155;\n}\n.codex-hsc-legend-item {\n  appearance: none;\n  border: 1px solid #e2e8f0;\n  background: #ffffff;\n  display: inline-flex;\n  align-items: center;\n  gap: 6px;\n  padding: 4px 7px;\n  border-radius: 7px;\n  cursor: pointer;\n  font-size: 11.5px;\n  font-weight: 700;\n  color: #334155;\n  text-align: left;\n}\n.codex-hsc-legend-item:hover {\n  background: #e2e8f0;\n}\n.codex-hsc-legend-item.is-hidden {\n  opacity: 0.42;\n  text-decoration: line-through;\n}\n.codex-hsc-swatch {\n  display: inline-block;\n  width: 11px;\n  height: 11px;\n  flex-shrink: 0;\n}\n.codex-hsc-swatch-circle {\n  border-radius: 50%;\n  border: 2.5px solid #ff0000;\n  background: #ffffff;\n}\n.codex-hsc-swatch-rect {\n  border: 2.5px solid rgba(0, 0, 255, 0.85);\n  background: #ffffff;\n}\n.codex-hsc-swatch-tri {\n  width: 0;\n  height: 0;\n  border-left: 5.5px solid transparent;\n  border-right: 5.5px solid transparent;\n  border-bottom: 10px solid rgba(128, 128, 128, 0.85);\n}\n.codex-hsc-swatch-dot {\n  border-radius: 50%;\n  border: 2.5px solid currentColor;\n  background: #ffffff;\n}\n@media (max-width: 1080px) and (min-width: 769px) {\n  .codex-hsc-side {\n    flex: 0 0 198px;\n    width: 198px;\n    padding: 8px 42px 10px 10px;\n  }\n}\n@media (max-width: 768px) {\n  #codexHomeCanvasChartHost {\n    min-height: 290px;\n    flex: 1 0 auto;\n  }\n  .codex-hsc-root {\n    flex-direction: column !important;\n  }\n  .codex-hsc-left-col {\n    flex: 0 0 auto;\n    height: auto;\n    overflow: visible;\n  }\n  .codex-hsc-topbar {\n    padding: 4px 8px;\n    gap: 4px;\n  }\n  .codex-hsc-title {\n    font-size: 12px;\n  }\n  .codex-hsc-badge,\n  .codex-hsc-mode-note {\n    font-size: 9.5px;\n    padding: 1px 6px;\n  }\n  .codex-hsc-seg button,\n  .codex-hsc-btn {\n    font-size: 10.5px;\n    padding: 2px 6px;\n  }\n  .codex-hsc-kpi-strip {\n    grid-template-columns: repeat(2, minmax(0, 1fr));\n    gap: 3px;\n    padding: 3px 50px 3px 7px;\n  }\n  .codex-hsc-kpi {\n    padding: 2.5px 6px;\n  }\n  .codex-hsc-kpi-label {\n    font-size: 9.5px;\n  }\n  .codex-hsc-kpi-val {\n    font-size: 11.5px;\n  }\n  .codex-hsc-kpi-sub {\n    display: none;\n  }\n  .codex-hsc-hud {\n    display: flex;\n    padding: 3px 50px 3px 7px;\n    font-size: 10.5px;\n    min-height: 24px;\n  }\n  .codex-hsc-stage {\n    min-height: 140px;\n    height: auto;\n    flex: 0 0 auto;\n    overflow: visible;\n  }\n  .codex-hsc-svg-wrap {\n    height: 144px;\n    min-height: 140px;\n    flex: 0 0 auto;\n    touch-action: pan-x;\n  }\n  .codex-hsc-side {\n    flex: 0 0 auto;\n    width: 100%;\n    height: auto;\n    border-left: none;\n    border-top: 1px solid #e2e8f0;\n    padding: 5px 52px 6px 8px;\n    gap: 5px;\n    overflow: visible;\n  }\n  .codex-hsc-side-heading {\n    display: none;\n  }\n  .codex-hsc-side-note {\n    font-size: 10px;\n    padding: 3px 6px;\n  }\n  .codex-hsc-legend {\n    flex-direction: row;\n    flex-wrap: wrap;\n    gap: 4px;\n  }\n  .codex-hsc-legend-item {\n    font-size: 10.5px;\n    padding: 2px 5px;\n  }\n  .codex-hsc-fac-legend {\n    flex-direction: row;\n    flex-wrap: wrap;\n    gap: 8px;\n    padding-top: 4px;\n  }\n  .codex-hsc-scrubber {\n    display: flex;\n    padding: 3px 50px 3px 7px;\n  }\n  .codex-hsc-vertical-table {\n    padding: 6px 52px 8px 8px;\n    height: auto;\n    max-height: none;\n    overflow: visible;\n  }\n  .codex-hsc-vhead {\n    grid-template-columns: 30px 1fr auto;\n    gap: 6px;\n    font-size: 10px;\n  }\n  .codex-hsc-vrow {\n    grid-template-columns: 30px minmax(48px, 1fr) auto;\n    gap: 6px;\n    padding: 4px 6px;\n    font-size: 10.5px;\n  }\n}\n@media (max-width: 350px) {\n  .codex-hsc-topbar { padding: 4px 6px; }\n  .codex-hsc-title { font-size: 11px; }\n  .codex-hsc-kpi-strip { padding: 3px 44px 3px 6px; gap: 3px; }\n  .codex-hsc-kpi-val { font-size: 11px; }\n  .codex-hsc-hud { padding: 3px 44px 3px 6px; font-size: 10px; }\n  .codex-hsc-scrubber { padding: 3px 44px 3px 6px; }\n  .codex-hsc-side { padding: 4px 46px 5px 6px; }\n}";
+    const SHADOW_CSS = ".codex-hsc-root {\n  box-sizing: border-box;\n  position: relative;\n  display: flex;\n  flex-direction: row;\n  flex: 1 1 auto;\n  min-height: 0;\n  width: 100%;\n  height: 100%;\n}\n.codex-hsc-left-col, .codex-hsc-topbar, .codex-hsc-drawer, .codex-hsc-kpi-strip, .codex-hsc-kpi, .codex-hsc-hud, .codex-hsc-stage, .codex-hsc-side, .codex-hsc-svg-wrap, .codex-hsc-vertical-table, .codex-hsc-vhead, .codex-hsc-scrubber, .codex-hsc-table-panel, .codex-hsc-tooltip, .codex-hsc-calc-banner, .codex-hsc-avg-toolbar, .codex-hsc-recon-pill, .codex-hsc-expand-btn, .codex-hsc-facet-menu, .codex-hsc-facet-trigger, .codex-hsc-facet-dims, .codex-hsc-facet-items {\n  box-sizing: border-box;\n}\n.codex-hsc-topbar {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: 8px;\n  padding: 7px 14px;\n  background: #ffffff;\n  border-bottom: 1px solid #e2e8f0;\n  flex-wrap: wrap;\n  flex-shrink: 0;\n}\n.codex-hsc-root.is-fullscreen .codex-hsc-topbar {\n  padding: 8px 16px;\n}\n.codex-hsc-root.is-fullscreen .codex-hsc-side {\n  flex: 0 0 212px;\n  width: 212px;\n  padding: 12px;\n}\n/* Full-height 2-column Desktop layout: Left Column (Topbar + Drawer + KPI + Stage + Table) | Right Full-Height Legend Column */\n.codex-hsc-left-col {\n  display: flex;\n  flex-direction: column;\n  flex: 1 1 0%;\n  min-width: 0;\n  min-height: 0;\n  height: 100%;\n  overflow: hidden;\n  background: #ffffff;\n}\n.codex-hsc-title-wrap {\n  display: flex;\n  align-items: center;\n  gap: 7px;\n  min-width: 0;\n  flex-wrap: wrap;\n}\n.codex-hsc-expand-btn {\n  appearance: none;\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n  width: 22px;\n  height: 22px;\n  padding: 0;\n  border-radius: 50%;\n  border: 1.5px solid #1a237e;\n  background: #ffffff;\n  color: #1a237e;\n  font-size: 15px;\n  font-weight: 800;\n  line-height: 1;\n  cursor: pointer;\n  flex-shrink: 0;\n  transition: background-color 0.14s ease, color 0.14s ease, transform 0.12s ease;\n}\n.codex-hsc-expand-btn:hover {\n  background: #eef2ff;\n  transform: scale(1.06);\n}\n.codex-hsc-expand-btn.is-expanded {\n  background: #1a237e;\n  color: #ffffff;\n  border-color: #1a237e;\n}\n.codex-hsc-expand-btn.is-expanded:hover {\n  background: #283593;\n}\n.codex-hsc-title {\n  margin: 0;\n  font-size: 14.5px;\n  font-weight: 800;\n  color: #1a237e;\n  letter-spacing: -0.02em;\n  white-space: nowrap;\n}\n.codex-hsc-badge {\n  display: inline-flex;\n  align-items: center;\n  padding: 2px 8px;\n  border-radius: 999px;\n  font-size: 11px;\n  font-weight: 700;\n  background: #eef2ff;\n  color: #1e3a8a;\n  border: 1px solid #c7d2fe;\n  white-space: nowrap;\n}\n.codex-hsc-badge.is-gated {\n  background: #fef3c7;\n  color: #92400e;\n  border-color: #fcd34d;\n}\n.codex-hsc-mode-note {\n  display: none;\n  align-items: center;\n  padding: 2px 8px;\n  border-radius: 999px;\n  font-size: 10.5px;\n  font-weight: 700;\n  background: #eff6ff;\n  color: #1d4ed8;\n  border: 1px solid #bfdbfe;\n  white-space: nowrap;\n}\n.codex-hsc-mode-note.visible {\n  display: inline-flex;\n}\n.codex-hsc-quick-actions {\n  display: flex;\n  align-items: center;\n  gap: 6px;\n  flex-wrap: wrap;\n}\n.codex-hsc-seg {\n  display: inline-flex;\n  align-items: center;\n  background: #f1f5f9;\n  border: 1px solid #cbd5e1;\n  border-radius: 8px;\n  padding: 2px;\n  gap: 2px;\n}\n.codex-hsc-seg button,\n.codex-hsc-btn {\n  appearance: none;\n  border: 1px solid transparent;\n  background: transparent;\n  color: #334155;\n  font-size: 12px;\n  font-weight: 700;\n  padding: 4px 9px;\n  border-radius: 6px;\n  cursor: pointer;\n  line-height: 1.2;\n  white-space: nowrap;\n  transition: background-color 0.15s ease, color 0.15s ease, border-color 0.15s ease;\n}\n.codex-hsc-seg button:hover,\n.codex-hsc-btn:hover {\n  background: #e2e8f0;\n  color: #0f172a;\n}\n.codex-hsc-seg button.active {\n  background: #1a237e;\n  color: #ffffff;\n  box-shadow: 0 1px 2px rgba(26, 35, 126, 0.28);\n}\n.codex-hsc-btn {\n  background: #f8fafc;\n  border-color: #cbd5e1;\n}\n.codex-hsc-btn-navy {\n  background: #1a237e;\n  color: #ffffff;\n  border-color: #1a237e;\n}\n.codex-hsc-btn-navy:hover {\n  background: #283593;\n  color: #ffffff;\n}\n.codex-hsc-legend-reopen {\n  display: none;\n  align-items: center;\n  gap: 3px;\n  background: #eef2ff;\n  color: #1e3a8a;\n  border-color: #a5b4fc;\n}\n.codex-hsc-legend-reopen:hover {\n  background: #e0e7ff;\n  color: #1a237e;\n  border-color: #818cf8;\n}\n.codex-hsc-root.is-legend-collapsed .codex-hsc-legend-reopen {\n  display: inline-flex;\n}\n.codex-hsc-root.is-legend-collapsed:not(.is-fullscreen) .codex-hsc-left-col {\n  padding-right: 10px;\n}\n.codex-hsc-drawer {\n  display: none;\n  flex-direction: column;\n  gap: 7px;\n  padding: 8px 14px;\n  background: #1a237e;\n  color: #ffffff;\n  border-bottom: 1px solid #283593;\n  flex-shrink: 0;\n}\n.codex-hsc-drawer.open {\n  display: flex;\n}\n.codex-hsc-drawer-row {\n  display: flex;\n  align-items: center;\n  gap: 7px;\n  flex-wrap: wrap;\n}\n.codex-hsc-drawer-label {\n  font-size: 11.5px;\n  font-weight: 800;\n  color: #c7d2fe;\n  white-space: nowrap;\n}\n.codex-hsc-drawer select {\n  padding: 3px 8px;\n  font-size: 12px;\n  font-weight: 700;\n  border-radius: 6px;\n  border: 1px solid #94a3b8;\n  background: #ffffff;\n  color: #0f172a;\n}\n.codex-hsc-drawer .codex-hsc-chip {\n  appearance: none;\n  border: 1px solid rgba(255, 255, 255, 0.32);\n  background: rgba(255, 255, 255, 0.12);\n  color: #ffffff;\n  font-size: 11.5px;\n  font-weight: 700;\n  padding: 3px 8px;\n  border-radius: 6px;\n  cursor: pointer;\n  white-space: nowrap;\n}\n.codex-hsc-drawer .codex-hsc-chip:hover {\n  background: rgba(255, 255, 255, 0.22);\n}\n.codex-hsc-drawer .codex-hsc-chip.active {\n  background: #fbbf24;\n  color: #0f172a;\n  border-color: #f59e0b;\n}\n.codex-hsc-drawer .codex-hsc-chip.series-off {\n  opacity: 0.48;\n  text-decoration: line-through;\n}\n/* Hierarchical Multi-Select Faceted Dropdown ('구분 작업:') */\n.codex-hsc-facet-wrap {\n  display: inline-flex;\n  align-items: center;\n  gap: 5px;\n  max-width: 100%;\n}\n.codex-hsc-facet-trigger {\n  appearance: none;\n  display: inline-flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: 8px;\n  min-width: 138px;\n  max-width: 280px;\n  padding: 3.5px 9px;\n  border-radius: 7px;\n  border: 1.5px solid #fbbf24;\n  background: #ffffff;\n  color: #0f172a;\n  font-size: 11.5px;\n  font-weight: 800;\n  cursor: pointer;\n  line-height: 1.25;\n  white-space: nowrap;\n  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.22);\n}\n.codex-hsc-facet-trigger:hover {\n  background: #fefce8;\n}\n.codex-hsc-facet-trigger.has-filter {\n  background: #fef3c7;\n  border-color: #f59e0b;\n  color: #78350f;\n}\n.codex-hsc-facet-trigger-txt {\n  overflow: hidden;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n}\n.codex-hsc-facet-caret {\n  font-size: 10px;\n  opacity: 0.78;\n  flex-shrink: 0;\n}\n.codex-hsc-facet-menu {\n  position: absolute;\n  top: 104px;\n  left: 14px;\n  z-index: 48;\n  width: 610px;\n  min-width: 340px;\n  min-height: 230px;\n  max-width: calc(100% - 20px);\n  max-height: calc(100% - 16px);\n  height: 315px;\n  display: none;\n  flex-direction: column;\n  background: #ffffff;\n  color: #0f172a;\n  border: 1.5px solid #1a237e;\n  border-radius: 11px;\n  box-shadow: 0 16px 38px rgba(15, 23, 42, 0.36);\n  overflow: hidden;\n  pointer-events: auto;\n  user-select: none;\n}\n.codex-hsc-facet-menu.open {\n  display: flex;\n}\n.codex-hsc-facet-menu.is-dragging {\n  box-shadow: 0 22px 46px rgba(15, 23, 42, 0.45);\n  opacity: 0.97;\n}\n.codex-hsc-facet-head {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: 8px;\n  padding: 7px 10px;\n  background: #eef2ff;\n  border-bottom: 1px solid #c7d2fe;\n  flex-wrap: wrap;\n  flex-shrink: 0;\n  cursor: grab;\n  touch-action: none;\n}\n.codex-hsc-facet-menu.is-dragging .codex-hsc-facet-head {\n  cursor: grabbing;\n}\n.codex-hsc-facet-dims-head {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: 4px;\n  padding: 2px 4px 5px 4px;\n  border-bottom: 1px dashed #cbd5e1;\n  margin-bottom: 3px;\n  font-size: 10.5px;\n  font-weight: 800;\n  color: #334155;\n  flex-shrink: 0;\n}\n.codex-hsc-facet-mini-acts {\n  display: inline-flex;\n  align-items: center;\n  gap: 3px;\n  flex-shrink: 0;\n}\n.codex-hsc-facet-mini-btn {\n  appearance: none;\n  border: 1px solid #cbd5e1;\n  background: #ffffff;\n  color: #1e3a8a;\n  font-size: 9.5px;\n  font-weight: 800;\n  padding: 1.5px 5px;\n  border-radius: 5px;\n  cursor: pointer;\n  line-height: 1.2;\n  white-space: nowrap;\n}\n.codex-hsc-facet-mini-btn:hover {\n  background: #e0e7ff;\n  border-color: #818cf8;\n}\n.codex-hsc-facet-resize-handle {\n  position: absolute;\n  right: 0;\n  bottom: 0;\n  width: 18px;\n  height: 18px;\n  cursor: nwse-resize;\n  touch-action: none;\n  z-index: 4;\n  background: linear-gradient(135deg, transparent 42%, #94a3b8 42%, #94a3b8 52%, transparent 52%, transparent 66%, #64748b 66%, #64748b 76%, transparent 76%);\n  border-bottom-right-radius: 9px;\n}\n.codex-hsc-facet-resize-handle:hover {\n  background: linear-gradient(135deg, transparent 42%, #4f46e5 42%, #4f46e5 52%, transparent 52%, transparent 66%, #1a237e 66%, #1a237e 76%, transparent 76%);\n}\n.codex-hsc-facet-head-left {\n  display: flex;\n  align-items: center;\n  gap: 6px;\n  flex-wrap: wrap;\n}\n.codex-hsc-facet-all-btn {\n  appearance: none;\n  border: 1px solid #4338ca;\n  background: #ffffff;\n  color: #1e3a8a;\n  font-size: 11px;\n  font-weight: 800;\n  padding: 2.5px 8px;\n  border-radius: 6px;\n  cursor: pointer;\n  white-space: nowrap;\n}\n.codex-hsc-facet-all-btn.active {\n  background: #1a237e;\n  color: #ffffff;\n}\n.codex-hsc-facet-summary {\n  font-size: 11px;\n  font-weight: 700;\n  color: #334155;\n  white-space: nowrap;\n}\n.codex-hsc-facet-search {\n  flex: 1 1 130px;\n  min-width: 110px;\n  max-width: 190px;\n  height: 24px;\n  padding: 2px 8px;\n  border: 1px solid #cbd5e1;\n  border-radius: 6px;\n  font-size: 11px;\n  color: #0f172a;\n  background: #ffffff;\n  outline: none;\n}\n.codex-hsc-facet-search:focus {\n  border-color: #1a237e;\n}\n.codex-hsc-facet-close {\n  appearance: none;\n  border: 1px solid #cbd5e1;\n  background: #ffffff;\n  color: #334155;\n  font-size: 11px;\n  font-weight: 800;\n  padding: 2.5px 8px;\n  border-radius: 6px;\n  cursor: pointer;\n  white-space: nowrap;\n}\n.codex-hsc-facet-close:hover {\n  background: #e2e8f0;\n}\n.codex-hsc-facet-selected-bar {\n  display: none;\n  align-items: center;\n  gap: 4px;\n  flex-wrap: wrap;\n  padding: 5px 10px;\n  background: #fffbeb;\n  border-bottom: 1px solid #fde68a;\n  max-height: 62px;\n  overflow-y: auto;\n  flex-shrink: 0;\n}\n.codex-hsc-facet-selected-bar.visible {\n  display: flex;\n}\n.codex-hsc-facet-tag {\n  appearance: none;\n  display: inline-flex;\n  align-items: center;\n  gap: 4px;\n  padding: 1.5px 7px;\n  border-radius: 999px;\n  border: 1px solid #f59e0b;\n  background: #fef3c7;\n  color: #78350f;\n  font-size: 10.5px;\n  font-weight: 700;\n  cursor: pointer;\n  max-width: 240px;\n}\n.codex-hsc-facet-tag span {\n  overflow: hidden;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n}\n.codex-hsc-facet-body {\n  display: flex;\n  flex-direction: row;\n  flex: 1 1 0%;\n  min-height: 170px;\n  overflow: hidden;\n}\n.codex-hsc-facet-dims {\n  flex: 0 0 184px;\n  width: 184px;\n  background: #f8fafc;\n  border-right: 1px solid #e2e8f0;\n  overflow-y: auto;\n  padding: 5px;\n  display: flex;\n  flex-direction: column;\n  gap: 3px;\n}\n.codex-hsc-facet-dim-row {\n  display: flex;\n  align-items: center;\n  gap: 5px;\n  padding: 4px 6px;\n  border-radius: 7px;\n  border: 1px solid transparent;\n  background: transparent;\n  transition: background-color 0.12s ease;\n}\n.codex-hsc-facet-dim-row:hover:not(.is-disabled) {\n  background: #e2e8f0;\n}\n.codex-hsc-facet-dim-row.is-focused {\n  background: #e0e7ff;\n  border-color: #a5b4fc;\n}\n.codex-hsc-facet-dim-row.is-disabled {\n  opacity: 0.36;\n  cursor: not-allowed;\n}\n.codex-hsc-facet-dim-cb {\n  width: 14px;\n  height: 14px;\n  margin: 0;\n  cursor: pointer;\n  accent-color: #1a237e;\n  flex-shrink: 0;\n}\n.codex-hsc-facet-dim-row.is-disabled .codex-hsc-facet-dim-cb {\n  cursor: not-allowed;\n}\n.codex-hsc-facet-dim-btn {\n  appearance: none;\n  border: none;\n  background: transparent;\n  flex: 1 1 auto;\n  min-width: 0;\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: 4px;\n  padding: 0;\n  color: #1e293b;\n  font-size: 11.5px;\n  font-weight: 700;\n  cursor: pointer;\n  text-align: left;\n}\n.codex-hsc-facet-dim-row.is-disabled .codex-hsc-facet-dim-btn {\n  color: #94a3b8;\n  cursor: not-allowed;\n}\n.codex-hsc-facet-dim-cnt {\n  font-size: 10px;\n  font-weight: 800;\n  padding: 0.5px 5px;\n  border-radius: 999px;\n  background: #e2e8f0;\n  color: #475569;\n  flex-shrink: 0;\n}\n.codex-hsc-facet-dim-cnt.has-sel {\n  background: #1a237e;\n  color: #ffffff;\n}\n.codex-hsc-facet-items {\n  flex: 1 1 0%;\n  min-width: 0;\n  overflow-y: auto;\n  padding: 6px 8px;\n  display: flex;\n  flex-direction: column;\n  gap: 3px;\n  background: #ffffff;\n}\n.codex-hsc-facet-items-head {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: 6px;\n  padding: 2px 4px 5px 4px;\n  border-bottom: 1px dashed #cbd5e1;\n  margin-bottom: 2px;\n  font-size: 11px;\n  font-weight: 800;\n  color: #1e3a8a;\n}\n.codex-hsc-facet-item {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: 8px;\n  padding: 4.5px 7px;\n  border-radius: 6px;\n  border: 1px solid #f1f5f9;\n  background: #ffffff;\n  font-size: 11.5px;\n  color: #1e293b;\n  cursor: pointer;\n  transition: background-color 0.1s ease, border-color 0.1s ease;\n}\n.codex-hsc-facet-item:hover:not(.is-disabled) {\n  background: #f8fafc;\n  border-color: #cbd5e1;\n}\n.codex-hsc-facet-item.is-selected {\n  background: #eef2ff;\n  border-color: #818cf8;\n  color: #1e1b4b;\n  font-weight: 700;\n}\n.codex-hsc-facet-item.is-disabled {\n  opacity: 0.36;\n  color: #94a3b8;\n  background: #f8fafc;\n  border-color: #f1f5f9;\n  cursor: not-allowed;\n  pointer-events: none;\n}\n.codex-hsc-facet-item-left {\n  display: flex;\n  align-items: center;\n  gap: 6px;\n  min-width: 0;\n  flex: 1 1 auto;\n}\n.codex-hsc-facet-item-left input {\n  width: 14px;\n  height: 14px;\n  margin: 0;\n  accent-color: #1a237e;\n  flex-shrink: 0;\n}\n.codex-hsc-facet-item-name {\n  overflow: hidden;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n}\n.codex-hsc-facet-item-meta {\n  font-size: 10.5px;\n  font-weight: 700;\n  color: #475569;\n  white-space: nowrap;\n  font-variant-numeric: tabular-nums;\n  flex-shrink: 0;\n}\n.codex-hsc-facet-item.is-disabled .codex-hsc-facet-item-meta {\n  color: #94a3b8;\n  font-weight: 600;\n}\n.codex-hsc-facet-foot {\n  padding: 5px 10px;\n  background: #f8fafc;\n  border-top: 1px solid #e2e8f0;\n  font-size: 10px;\n  font-weight: 600;\n  color: #64748b;\n  word-break: keep-all;\n  flex-shrink: 0;\n}\n.codex-hsc-kpi-strip {\n  display: grid;\n  grid-template-columns: repeat(4, minmax(0, 1fr));\n  gap: 8px;\n  padding: 7px 14px;\n  background: #f8fafc;\n  border-bottom: 1px solid #e2e8f0;\n  flex-shrink: 0;\n}\n.codex-hsc-kpi {\n  background: #ffffff;\n  border: 1px solid #e2e8f0;\n  border-radius: 8px;\n  padding: 5px 10px;\n  min-width: 0;\n}\n.codex-hsc-kpi-label {\n  font-size: 11px;\n  font-weight: 700;\n  color: #64748b;\n  white-space: nowrap;\n  overflow: hidden;\n  text-overflow: ellipsis;\n}\n.codex-hsc-kpi-val {\n  font-size: 14px;\n  font-weight: 800;\n  color: #0f172a;\n  margin-top: 1px;\n  white-space: nowrap;\n  overflow: hidden;\n  text-overflow: ellipsis;\n}\n.codex-hsc-kpi-val.accent-red { color: #dc2626; }\n.codex-hsc-kpi-val.accent-blue { color: #1d4ed8; }\n.codex-hsc-kpi-val.accent-amber { color: #b45309; }\n.codex-hsc-kpi-val.accent-muted { color: #94a3b8; }\n.codex-hsc-kpi-sub {\n  font-size: 10.5px;\n  color: #64748b;\n  margin-top: 1px;\n  white-space: nowrap;\n  overflow: hidden;\n  text-overflow: ellipsis;\n}\n.codex-hsc-hud {\n  display: none;\n  align-items: center;\n  justify-content: space-between;\n  gap: 6px;\n  padding: 4px 10px;\n  background: #eff6ff;\n  border-bottom: 1px solid #bfdbfe;\n  font-size: 11.5px;\n  font-weight: 700;\n  color: #1e3a8a;\n  min-height: 26px;\n  flex-wrap: wrap;\n  flex-shrink: 0;\n}\n.codex-hsc-hud-month {\n  background: #1a237e;\n  color: #ffffff;\n  padding: 1.5px 7px;\n  border-radius: 999px;\n  font-size: 10.5px;\n  white-space: nowrap;\n}\n.codex-hsc-hud-vals {\n  display: flex;\n  align-items: center;\n  gap: 8px;\n  flex-wrap: wrap;\n  min-width: 0;\n}\n.codex-hsc-stage {\n  position: relative;\n  flex: 1 1 0%;\n  min-width: 0;\n  min-height: 0;\n  height: 100%;\n  background: #ffffff;\n  overflow: hidden;\n  display: flex;\n  flex-direction: column;\n}\n.codex-hsc-topbar[hidden], .codex-hsc-kpi-strip[hidden], .codex-hsc-stage-tools button[hidden] {\n  display: none;\n}\n.codex-hsc-stage-tools {\n  position: absolute;\n  top: 2px;\n  left: 4px;\n  z-index: 4;\n  display: flex;\n  align-items: center;\n  gap: 5px;\n}\n.codex-hsc-stage-tools.is-table {\n  position: relative;\n  inset: auto;\n  padding: 2px 4px;\n}\n.codex-hsc-zoom-btn {\n  appearance: none;\n  display: inline-flex;\n  align-items: center;\n  gap: 3px;\n  padding: 2px 8px;\n  border-radius: 999px;\n  border: 1px solid #f43f5e;\n  background: rgba(255, 255, 255, 0.94);\n  color: #be123c;\n  font-size: 11px;\n  font-weight: 800;\n  line-height: 1.25;\n  cursor: pointer;\n  white-space: nowrap;\n  transition: background-color 0.14s ease, color 0.14s ease, box-shadow 0.14s ease;\n}\n.codex-hsc-zoom-btn:hover {\n  background: #fff1f2;\n}\n.codex-hsc-zoom-btn.is-selecting {\n  background: #e11d48;\n  border-color: #be123c;\n  color: #ffffff;\n  box-shadow: 0 2px 8px rgba(225, 29, 72, 0.34);\n}\n.codex-hsc-zoom-btn.is-zoomed {\n  background: #b91c1c;\n  border-color: #991b1b;\n  color: #ffffff;\n  box-shadow: 0 2px 8px rgba(185, 28, 28, 0.34);\n}\n.codex-hsc-toast {\n  position: absolute;\n  left: 50%;\n  bottom: 28px;\n  transform: translateX(-50%);\n  z-index: 36;\n  display: none;\n  align-items: center;\n  gap: 6px;\n  padding: 5px 12px;\n  border-radius: 999px;\n  background: rgba(15, 23, 42, 0.92);\n  color: #f8fafc;\n  border: 1px solid rgba(148, 163, 184, 0.45);\n  font-size: 11.5px;\n  font-weight: 700;\n  line-height: 1.3;\n  box-shadow: 0 6px 18px rgba(15, 23, 42, 0.28);\n  pointer-events: none;\n  white-space: nowrap;\n  max-width: calc(100% - 20px);\n  overflow: hidden;\n  text-overflow: ellipsis;\n}\n.codex-hsc-toast.visible {\n  display: inline-flex;\n}\n.codex-hsc-toast.is-success {\n  background: rgba(6, 95, 70, 0.95);\n  border-color: rgba(110, 231, 183, 0.55);\n}\n.codex-hsc-toast.is-warn {\n  background: rgba(180, 83, 9, 0.95);\n  border-color: rgba(252, 211, 77, 0.6);\n}\n.codex-hsc-svg-wrap {\n  width: 100%;\n  height: 100%;\n  flex: 1 1 0%;\n  min-height: 0;\n  position: relative;\n  touch-action: pan-y;\n}\n.codex-hsc-svg,\n.codex-hsc-canvas {\n  display: block;\n  width: 100%;\n  height: 100%;\n  user-select: none;\n}\n/* Full-Height Right Legend & Tools Column on Desktop (runs top-to-bottom, zero encroachment from topbar/KPIs!) */\n.codex-hsc-side {\n  flex: 0 0 226px;\n  width: 226px;\n  min-height: 0;\n  height: 100%;\n  display: flex;\n  flex-direction: column;\n  justify-content: space-between;\n  gap: 10px;\n  padding: 10px 46px 12px 12px;\n  background: #f8fafc;\n  border-left: 1px solid #e2e8f0;\n  overflow-y: auto;\n}\n.codex-hsc-side.is-collapsed {\n  display: none !important;\n}\n.codex-hsc-side-block {\n  display: flex;\n  flex-direction: column;\n  gap: 6px;\n}\n.codex-hsc-side-head {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: 6px;\n  border-bottom: 1px solid #e2e8f0;\n  padding-bottom: 5px;\n}\n.codex-hsc-side-heading {\n  font-size: 11px;\n  font-weight: 800;\n  color: #1e293b;\n  letter-spacing: -0.01em;\n  min-width: 0;\n  overflow: hidden;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n}\n.codex-hsc-side-toggle {\n  appearance: none;\n  display: inline-flex;\n  align-items: center;\n  gap: 2px;\n  padding: 1.5px 6px;\n  border-radius: 5px;\n  border: 1px solid #cbd5e1;\n  background: #ffffff;\n  color: #475569;\n  font-size: 10px;\n  font-weight: 800;\n  line-height: 1.25;\n  cursor: pointer;\n  white-space: nowrap;\n  flex-shrink: 0;\n  transition: background-color 0.14s ease, color 0.14s ease, border-color 0.14s ease;\n}\n.codex-hsc-side-toggle:hover {\n  background: #eef2ff;\n  color: #1e3a8a;\n  border-color: #818cf8;\n}\n.codex-hsc-side-note {\n  font-size: 10.5px;\n  line-height: 1.42;\n  color: #475569;\n  background: #eef2ff;\n  border: 1px solid #c7d2fe;\n  border-radius: 7px;\n  padding: 5px 7px;\n  word-break: keep-all;\n  overflow-wrap: break-word;\n}\n.codex-hsc-phrase {\n  display: inline-block;\n  white-space: nowrap;\n}\n.codex-hsc-fac-legend {\n  display: none;\n  flex-direction: column;\n  gap: 4px;\n  padding-top: 6px;\n  border-top: 1px dashed #cbd5e1;\n}\n.codex-hsc-fac-legend.visible {\n  display: flex;\n}\n.codex-hsc-fac-row {\n  display: flex;\n  align-items: center;\n  gap: 6px;\n  font-size: 11px;\n  font-weight: 700;\n  color: #334155;\n}\n.codex-hsc-fac-swatch {\n  display: inline-block;\n  width: 10px;\n  height: 10px;\n  border-radius: 2px;\n  flex-shrink: 0;\n}\n/* Proximity Single-Point Tooltip (Hover: non-blocking, Pinned: draggable!) */\n.codex-hsc-tooltip {\n  position: absolute;\n  z-index: 30;\n  min-width: 204px;\n  max-width: 290px;\n  background: rgba(15, 23, 42, 0.96);\n  color: #f8fafc;\n  border: 1.5px solid rgba(148, 163, 184, 0.4);\n  border-radius: 10px;\n  padding: 8px 11px;\n  font-size: 12px;\n  line-height: 1.45;\n  box-shadow: 0 10px 26px rgba(15, 23, 42, 0.32);\n  pointer-events: none !important;\n  display: none;\n  user-select: none;\n}\n.codex-hsc-tooltip.visible {\n  display: block;\n}\n.codex-hsc-tooltip.pinned {\n  pointer-events: auto !important;\n  border-color: #f87171;\n  box-shadow: 0 12px 28px rgba(15, 23, 42, 0.38);\n}\n.codex-hsc-tooltip.is-dragging,\n.codex-hsc-calc-banner.is-dragging {\n  box-shadow: 0 16px 34px rgba(15, 23, 42, 0.45);\n  opacity: 0.96;\n}\n.codex-hsc-tooltip-head {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: 8px;\n  font-weight: 800;\n  font-size: 12.5px;\n  color: #ffffff;\n  border-bottom: 1px solid rgba(255, 255, 255, 0.16);\n  padding-bottom: 4px;\n  margin-bottom: 5px;\n}\n.codex-hsc-tooltip.pinned .codex-hsc-tooltip-head {\n  cursor: grab;\n  touch-action: none;\n}\n.codex-hsc-tooltip.pinned.is-dragging .codex-hsc-tooltip-head {\n  cursor: grabbing;\n}\n.codex-hsc-drag-grip {\n  opacity: 0.72;\n  font-size: 12px;\n  margin-right: 4px;\n  letter-spacing: -1px;\n}\n.codex-hsc-root .codex-hsc-tooltip-close {\n  appearance: none !important;\n  border: none !important;\n  background: rgba(255, 255, 255, 0.22) !important;\n  color: #ffffff !important;\n  width: 20px !important;\n  height: 20px !important;\n  min-width: 20px !important;\n  padding: 0 !important;\n  border-radius: 50% !important;\n  font-size: 11px !important;\n  font-weight: 800 !important;\n  cursor: pointer !important;\n  line-height: 1 !important;\n  display: inline-flex !important;\n  align-items: center !important;\n  justify-content: center !important;\n  pointer-events: auto !important;\n}\n.codex-hsc-tooltip-row {\n  display: flex;\n  justify-content: space-between;\n  gap: 10px;\n  margin: 2px 0;\n}\n.codex-hsc-tooltip-kor {\n  font-size: 11px;\n  color: #fde68a;\n  margin: 1px 0 4px 0;\n}\n.codex-hsc-recon-ok {\n  margin-top: 5px;\n  padding-top: 4px;\n  border-top: 1px solid rgba(255, 255, 255, 0.16);\n  font-size: 10.5px;\n  font-weight: 700;\n  color: #86efac;\n  word-break: keep-all;\n  overflow-wrap: break-word;\n  display: flex;\n  flex-wrap: wrap;\n  column-gap: 4px;\n  row-gap: 1px;\n}\n.codex-hsc-recon-warn {\n  margin-top: 5px;\n  padding: 5px 7px;\n  border-radius: 7px;\n  background: rgba(245, 158, 11, 0.2);\n  border: 1px solid #fbbf24;\n  color: #fef3c7;\n  font-size: 11px;\n  line-height: 1.42;\n  word-break: keep-all;\n  overflow-wrap: break-word;\n}\n.codex-hsc-recon-warn strong {\n  color: #fde047;\n}\n/* Average-Line Hover Summary Toolbar */\n.codex-hsc-avg-toolbar {\n  position: absolute;\n  top: 8px;\n  left: 50%;\n  transform: translateX(-50%);\n  z-index: 28;\n  display: none;\n  align-items: center;\n  gap: 8px;\n  flex-wrap: wrap;\n  max-width: calc(100% - 24px);\n  padding: 6px 12px;\n  border-radius: 999px;\n  background: rgba(15, 23, 42, 0.94);\n  color: #f8fafc;\n  border: 1.5px solid #93c5fd;\n  box-shadow: 0 8px 22px rgba(15, 23, 42, 0.28);\n  font-size: 11.5px;\n  line-height: 1.3;\n  pointer-events: none;\n  white-space: nowrap;\n}\n.codex-hsc-avg-toolbar.visible {\n  display: inline-flex;\n}\n.codex-hsc-avg-tb-badge {\n  display: inline-flex;\n  align-items: center;\n  gap: 4px;\n  padding: 2px 8px;\n  border-radius: 999px;\n  font-weight: 800;\n  font-size: 11px;\n  color: #ffffff;\n}\n.codex-hsc-avg-tb-item {\n  display: inline-flex;\n  align-items: center;\n  gap: 4px;\n  color: #e2e8f0;\n  font-weight: 600;\n}\n.codex-hsc-avg-tb-item strong {\n  color: #fde68a;\n  font-weight: 800;\n}\n.codex-hsc-avg-tb-sep {\n  color: rgba(148, 163, 184, 0.55);\n}\n.codex-hsc-recon-pill {\n  display: flex;\n  flex-wrap: wrap;\n  align-items: center;\n  column-gap: 4px;\n  row-gap: 1px;\n  font-size: 10.5px;\n  font-weight: 700;\n  line-height: 1.4;\n  border-radius: 7px;\n  padding: 4px 7px;\n  border: 1px solid #bbf7d0;\n  background: #f0fdf4;\n  color: #166534;\n  word-break: keep-all;\n  overflow-wrap: break-word;\n}\n.codex-hsc-recon-pill.is-warn {\n  border-color: #f59e0b;\n  background: #fffbeb;\n  color: #92400e;\n}\n.codex-hsc-recon-pill.is-muted {\n  border-color: #cbd5e1;\n  background: #f1f5f9;\n  color: #64748b;\n}\n/* Proximity Draggable Multi-Point Sum/Diff & Multi-Year Comparison Popup */\n.codex-hsc-calc-banner {\n  position: absolute;\n  left: 12px;\n  top: 12px;\n  z-index: 32;\n  background: rgba(26, 35, 126, 0.96);\n  color: #ffffff;\n  border: 1.5px solid #fbbf24;\n  border-radius: 10px;\n  padding: 8px 11px;\n  font-size: 12px;\n  min-width: 230px;\n  max-width: 340px;\n  max-height: calc(100% - 16px);\n  overflow-y: auto;\n  box-shadow: 0 10px 26px rgba(15, 23, 42, 0.34);\n  display: none;\n  pointer-events: auto;\n  user-select: none;\n}\n.codex-hsc-calc-banner.visible {\n  display: block;\n}\n.codex-hsc-calc-banner.is-multi-year {\n  background: #ffffff;\n  color: #0f172a;\n  border: 2px solid #c62828;\n  min-width: 270px;\n  max-width: 375px;\n  padding: 0;\n}\n.codex-hsc-calc-head {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: 8px;\n  cursor: grab;\n  touch-action: none;\n  margin-bottom: 4px;\n}\n.codex-hsc-calc-banner.is-dragging .codex-hsc-calc-head {\n  cursor: grabbing;\n}\n.codex-hsc-calc-banner.is-multi-year .codex-hsc-calc-head {\n  background: #c62828;\n  color: #ffffff;\n  padding: 7px 10px;\n  margin-bottom: 0;\n  border-radius: 8px 8px 0 0;\n  font-size: 12px;\n  font-weight: 800;\n}\n.codex-hsc-my-body {\n  padding: 8px 10px;\n  display: flex;\n  flex-direction: column;\n  gap: 6px;\n  font-size: 11.5px;\n  line-height: 1.4;\n}\n.codex-hsc-my-tabs {\n  display: flex;\n  align-items: center;\n  gap: 4px;\n  flex-wrap: wrap;\n}\n.codex-hsc-my-tab {\n  appearance: none;\n  border: 1px solid #cbd5e1;\n  background: #f8fafc;\n  color: #334155;\n  font-size: 10.5px;\n  font-weight: 700;\n  padding: 2px 7px;\n  border-radius: 999px;\n  cursor: pointer;\n}\n.codex-hsc-my-tab.active {\n  background: #c62828;\n  color: #ffffff;\n  border-color: #c62828;\n}\n.codex-hsc-my-base {\n  background: #ffebee;\n  border: 1px solid #ef9a9a;\n  border-radius: 7px;\n  padding: 6px 8px;\n  color: #7f1d1d;\n}\n.codex-hsc-my-comp {\n  background: #e3f2fd;\n  border: 1px solid #90caf9;\n  border-radius: 7px;\n  padding: 6px 8px;\n  color: #0d47a1;\n}\n.codex-hsc-my-title {\n  font-weight: 800;\n  font-size: 11.5px;\n  margin-bottom: 2px;\n}\n.codex-hsc-my-line {\n  font-size: 11px;\n  margin: 1px 0;\n}\n.codex-hsc-my-diff-pos { color: #b91c1c; font-weight: 800; }\n.codex-hsc-my-diff-neg { color: #1d4ed8; font-weight: 800; }\n.codex-hsc-my-kor {\n  font-size: 10.5px;\n  color: #475569;\n  margin-top: 1px;\n}\n.codex-hsc-scrubber {\n  display: flex;\n  align-items: center;\n  gap: 8px;\n  padding: 4px 14px;\n  background: #f8fafc;\n  border-top: 1px solid #e2e8f0;\n  flex-shrink: 0;\n}\n.codex-hsc-scrubber-bar {\n  position: relative;\n  flex: 1 1 auto;\n  display: grid;\n  grid-template-columns: repeat(12, 1fr);\n  gap: 3px;\n  height: 20px;\n  align-items: end;\n  background: #e2e8f0;\n  border-radius: 6px;\n  padding: 2px 4px;\n  cursor: pointer;\n}\n.codex-hsc-scrubber-cell {\n  border-radius: 2px;\n  background: #94a3b8;\n  min-height: 3px;\n  transition: background-color 0.12s ease, opacity 0.12s ease;\n}\n.codex-hsc-scrubber-cell:hover {\n  opacity: 0.85;\n}\n.codex-hsc-scrubber-cell.in-win {\n  background: #ef4444;\n}\n.codex-hsc-scrubber-cell.is-sel {\n  outline: 1.5px solid #1a237e;\n}\n.codex-hsc-scrubber-range {\n  font-size: 10.5px;\n  font-weight: 700;\n  color: #475569;\n  white-space: nowrap;\n  flex-shrink: 0;\n}\n/* Vertical Table works on BOTH Desktop Fullscreen and Mobile Portrait */\n.codex-hsc-vertical-table {\n  display: none;\n  flex-direction: column;\n  gap: 3px;\n  padding: 6px 12px;\n  flex: 1 1 0%;\n  min-height: 0;\n  height: 100%;\n  overflow-y: auto;\n  background: #ffffff;\n}\n.codex-hsc-vertical-table.active {\n  display: flex;\n}\n.codex-hsc-vhead {\n  display: grid;\n  grid-template-columns: 44px 1fr 195px;\n  align-items: center;\n  gap: 10px;\n  padding: 3px 8px;\n  font-size: 11px;\n  font-weight: 800;\n  color: #475569;\n  background: #f1f5f9;\n  border-radius: 6px;\n  position: sticky;\n  top: 0;\n  z-index: 2;\n}\n.codex-hsc-vrow {\n  display: grid;\n  grid-template-columns: 44px 1fr 195px;\n  align-items: center;\n  gap: 10px;\n  padding: 2.5px 8px;\n  border-radius: 6px;\n  border: 1px solid #e2e8f0;\n  background: #f8fafc;\n  font-size: 11.5px;\n  cursor: pointer;\n}\n.codex-hsc-vrow:hover {\n  border-color: #94a3b8;\n  background: #f1f5f9;\n}\n.codex-hsc-vrow.is-now {\n  background: #fff1f2;\n  border-color: #fecdd3;\n}\n.codex-hsc-vbar-track {\n  height: 11px;\n  background: #e2e8f0;\n  border-radius: 999px;\n  overflow: hidden;\n  display: flex;\n}\n.codex-hsc-vbar-fill {\n  height: 100%;\n  background: #ef4444;\n  border-radius: 999px;\n}\n.codex-hsc-vbar-dorm { background: #2563eb; height: 100%; }\n.codex-hsc-vbar-house { background: #0d9488; height: 100%; }\n.codex-hsc-vbar-common { background: #94a3b8; height: 100%; }\n.codex-hsc-table-panel {\n  display: none;\n  border-top: 1px solid #cbd5e1;\n  background: #ffffff;\n  overflow-x: auto;\n  max-height: 215px;\n  flex-shrink: 0;\n}\n.codex-hsc-table-panel.open {\n  display: block;\n}\n.codex-hsc-table-bar {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: 8px;\n  flex-wrap: wrap;\n  padding: 4px 8px;\n  background: #f1f5f9;\n  border-bottom: 1px solid #cbd5e1;\n  position: sticky;\n  left: 0;\n  font-size: 11px;\n  font-weight: 700;\n  color: #334155;\n}\n.codex-hsc-table-bar-left,\n.codex-hsc-table-bar-right {\n  display: inline-flex;\n  align-items: center;\n  gap: 8px;\n  flex-wrap: wrap;\n}\n.codex-hsc-table-chk {\n  display: inline-flex;\n  align-items: center;\n  gap: 4px;\n  cursor: pointer;\n  white-space: nowrap;\n}\n.codex-hsc-table-chk input {\n  margin: 0;\n  accent-color: #1a237e;\n}\n.codex-hsc-table-btn {\n  appearance: none;\n  border: 1px solid #cbd5e1;\n  background: #ffffff;\n  color: #1e293b;\n  font-size: 10.5px;\n  font-weight: 800;\n  padding: 2px 7px;\n  border-radius: 5px;\n  cursor: pointer;\n  white-space: nowrap;\n}\n.codex-hsc-table-btn:hover {\n  background: #eef2ff;\n  border-color: #818cf8;\n  color: #1e3a8a;\n}\n.codex-hsc-table-panel tr.is-avg-row td {\n  background: #f8fafc;\n  font-style: italic;\n  color: #475569;\n}\n.codex-hsc-table-panel th.is-subtotal,\n.codex-hsc-table-panel td.is-subtotal {\n  background: #eef2ff;\n  font-weight: 800;\n  color: #1e3a8a;\n}\n.codex-hsc-table-panel table {\n  width: 100%;\n  border-collapse: collapse;\n  font-size: 11.5px;\n  white-space: nowrap;\n}\n.codex-hsc-table-panel th,\n.codex-hsc-table-panel td {\n  border: 1px solid #e2e8f0;\n  padding: 4px 7px;\n  text-align: right;\n}\n.codex-hsc-table-panel th:first-child,\n.codex-hsc-table-panel td:first-child {\n  text-align: left;\n  position: sticky;\n  left: 0;\n  background: #f8fafc;\n  font-weight: 700;\n}\n.codex-hsc-interaction-hint {\n  min-width: 0;\n  font-size: 10px;\n  line-height: 1.38;\n  color: #e0e7ff;\n  font-weight: 500;\n  word-break: keep-all;\n  overflow-wrap: anywhere;\n}\n.codex-hsc-legend {\n  display: flex;\n  flex-direction: column;\n  align-items: stretch;\n  gap: 4px;\n  font-size: 12px;\n  font-weight: 700;\n  color: #334155;\n}\n.codex-hsc-legend-item {\n  appearance: none;\n  border: 1px solid #e2e8f0;\n  background: #ffffff;\n  display: inline-flex;\n  align-items: center;\n  gap: 6px;\n  padding: 4px 7px;\n  border-radius: 7px;\n  cursor: pointer;\n  font-size: 11.5px;\n  font-weight: 700;\n  color: #334155;\n  text-align: left;\n}\n.codex-hsc-legend-item:hover {\n  background: #e2e8f0;\n}\n.codex-hsc-legend-item.is-hidden {\n  opacity: 0.42;\n  text-decoration: line-through;\n}\n.codex-hsc-swatch {\n  display: inline-block;\n  width: 11px;\n  height: 11px;\n  flex-shrink: 0;\n}\n.codex-hsc-swatch-circle {\n  border-radius: 50%;\n  border: 2.5px solid #ff0000;\n  background: #ffffff;\n}\n.codex-hsc-swatch-rect {\n  border: 2.5px solid rgba(0, 0, 255, 0.85);\n  background: #ffffff;\n}\n.codex-hsc-swatch-tri {\n  width: 0;\n  height: 0;\n  border-left: 5.5px solid transparent;\n  border-right: 5.5px solid transparent;\n  border-bottom: 10px solid rgba(128, 128, 128, 0.85);\n}\n.codex-hsc-swatch-dot {\n  border-radius: 50%;\n  border: 2.5px solid currentColor;\n  background: #ffffff;\n}\n@media (max-width: 1080px) and (min-width: 769px) {\n  .codex-hsc-side {\n    flex: 0 0 198px;\n    width: 198px;\n    padding: 8px 42px 10px 10px;\n  }\n}\n@media (max-width: 768px) {\n  #codexHomeCanvasChartHost {\n    min-height: 290px;\n    flex: 1 0 auto;\n  }\n  .codex-hsc-root {\n    flex-direction: column !important;\n  }\n  .codex-hsc-left-col {\n    flex: 0 0 auto;\n    height: auto;\n    overflow: visible;\n  }\n  .codex-hsc-topbar {\n    padding: 4px 8px;\n    gap: 4px;\n  }\n  .codex-hsc-title {\n    font-size: 12px;\n  }\n  .codex-hsc-badge,\n  .codex-hsc-mode-note {\n    font-size: 9.5px;\n    padding: 1px 6px;\n  }\n  .codex-hsc-seg button,\n  .codex-hsc-btn {\n    font-size: 10.5px;\n    padding: 2px 6px;\n  }\n  .codex-hsc-kpi-strip {\n    grid-template-columns: repeat(2, minmax(0, 1fr));\n    gap: 3px;\n    padding: 3px 50px 3px 7px;\n  }\n  .codex-hsc-kpi {\n    padding: 2.5px 6px;\n  }\n  .codex-hsc-kpi-label {\n    font-size: 9.5px;\n  }\n  .codex-hsc-kpi-val {\n    font-size: 11.5px;\n  }\n  .codex-hsc-kpi-sub {\n    display: none;\n  }\n  .codex-hsc-hud {\n    display: flex;\n    padding: 3px 50px 3px 7px;\n    font-size: 10.5px;\n    min-height: 24px;\n  }\n  .codex-hsc-stage {\n    min-height: 140px;\n    height: auto;\n    flex: 0 0 auto;\n    overflow: visible;\n  }\n  .codex-hsc-svg-wrap {\n    height: 144px;\n    min-height: 140px;\n    flex: 0 0 auto;\n    touch-action: pan-x;\n  }\n  .codex-hsc-side {\n    flex: 0 0 auto;\n    width: 100%;\n    height: auto;\n    border-left: none;\n    border-top: 1px solid #e2e8f0;\n    padding: 5px 52px 6px 8px;\n    gap: 5px;\n    overflow: visible;\n  }\n  .codex-hsc-side-heading {\n    display: none;\n  }\n  .codex-hsc-side-note {\n    font-size: 10px;\n    padding: 3px 6px;\n  }\n  .codex-hsc-legend {\n    flex-direction: row;\n    flex-wrap: wrap;\n    gap: 4px;\n  }\n  .codex-hsc-legend-item {\n    font-size: 10.5px;\n    padding: 2px 5px;\n  }\n  .codex-hsc-fac-legend {\n    flex-direction: row;\n    flex-wrap: wrap;\n    gap: 8px;\n    padding-top: 4px;\n  }\n  .codex-hsc-scrubber {\n    display: flex;\n    padding: 3px 50px 3px 7px;\n  }\n  .codex-hsc-vertical-table {\n    padding: 6px 52px 8px 8px;\n    height: auto;\n    max-height: none;\n    overflow: visible;\n  }\n  .codex-hsc-vhead {\n    grid-template-columns: 30px 1fr auto;\n    gap: 6px;\n    font-size: 10px;\n  }\n  .codex-hsc-vrow {\n    grid-template-columns: 30px minmax(48px, 1fr) auto;\n    gap: 6px;\n    padding: 4px 6px;\n    font-size: 10.5px;\n  }\n}\n@media (max-width: 350px) {\n  .codex-hsc-topbar { padding: 4px 6px; }\n  .codex-hsc-title { font-size: 11px; }\n  .codex-hsc-kpi-strip { padding: 3px 44px 3px 6px; gap: 3px; }\n  .codex-hsc-kpi-val { font-size: 11px; }\n  .codex-hsc-hud { padding: 3px 44px 3px 6px; font-size: 10px; }\n  .codex-hsc-scrubber { padding: 3px 44px 3px 6px; }\n  .codex-hsc-side { padding: 4px 46px 5px 6px; }\n}";
     let uiRoot = null;
     let renderedPoints = [];
     let renderedAvgLines = [];
@@ -155329,14 +155507,23 @@ window.openAddNewProjectModal = function(editProject) {
         '    <button type="button" class="codex-hsc-chip" data-hsc-act="toggleTable">테이블</button>',
         '    <button type="button" class="codex-hsc-chip" data-hsc-act="uploadCsv">CSV 업로드</button>',
         '    <button type="button" class="codex-hsc-chip" data-hsc-act="downloadCsv">CSV 다운</button>',
+        '    <button type="button" class="codex-hsc-chip" data-hsc-act="downloadChartExcel" title="차트 이미지와 월별 데이터를 Excel(.xlsx)로 저장">Excel 저장</button>',
+        '    <button type="button" class="codex-hsc-chip" data-hsc-act="downloadChartPng" title="현재 차트 이미지를 PNG로 저장">PNG 저장</button>',
         '    <input type="file" accept=".csv" data-hsc-el="csvInput" style="display:none" />',
         '  </div>',
-        '  <div class="codex-hsc-drawer-row" data-hsc-el="interactionSettings" role="group" aria-label="차트 연산 및 툴팁">',
+        '  <div class="codex-hsc-drawer-row" data-hsc-el="interactionSettings" role="group" aria-label="차트 연산, 라벨 및 툴팁">',
         '    <span class="codex-hsc-drawer-label">연산:</span>',
         '    <button type="button" class="codex-hsc-chip active" data-hsc-act="calcMode" data-val="sum" aria-pressed="true">합계(+)</button>',
         '    <button type="button" class="codex-hsc-chip" data-hsc-act="calcMode" data-val="diff" aria-pressed="false">차액(-)</button>',
         '    <button type="button" class="codex-hsc-chip active" data-hsc-act="toggleNormalTooltip" data-hsc-el="tooltipToggleBtn" aria-pressed="true">툴팁 ON</button>',
-        '    <span class="codex-hsc-interaction-hint">타 연도 클릭: 연도 비교 · 더블클릭: 초기화</span>',
+        '    <span class="codex-hsc-drawer-label">라벨:</span>',
+        '    <button type="button" class="codex-hsc-chip active" data-hsc-act="labelPos" data-val="off" title="데이터 포인트 수치 라벨 숨김">숨김</button>',
+        '    <button type="button" class="codex-hsc-chip" data-hsc-act="labelPos" data-val="auto" title="충돌 회피 자동 수치 라벨">자동</button>',
+        '    <button type="button" class="codex-hsc-chip" data-hsc-act="labelPos" data-val="top">위</button>',
+        '    <button type="button" class="codex-hsc-chip" data-hsc-act="labelPos" data-val="bottom">아래</button>',
+        '    <button type="button" class="codex-hsc-chip" data-hsc-act="labelPos" data-val="left">왼쪽</button>',
+        '    <button type="button" class="codex-hsc-chip" data-hsc-act="labelPos" data-val="right">오른쪽</button>',
+        '    <span class="codex-hsc-interaction-hint">Shift: 차액 · 타 연도 클릭: 비교 · 더블클릭: 초기화</span>',
         '  </div>'
       ].join('');
       return drawer;
@@ -155382,6 +155569,7 @@ window.openAddNewProjectModal = function(editProject) {
         '    <div class="codex-hsc-stage" data-hsc-el="stage">',
         '      <div class="codex-hsc-stage-tools" data-hsc-el="stageTools">',
         '        <button type="button" class="codex-hsc-expand-btn" data-hsc-act="toggleFullscreen" data-hsc-el="expandBtn" aria-label="차트 전체 화면 확대" aria-pressed="false" title="전체 화면 확대 (+)">+</button>',
+        '        <button type="button" class="codex-hsc-zoom-btn" data-hsc-act="toggleZoom" data-hsc-el="zoomBtn" aria-pressed="false" title="그래프 영역 드래그 확대 / 원복 (ESC)">🔍 확대</button>',
         '        <button type="button" class="codex-hsc-btn" data-hsc-act="toggleHeader" data-hsc-el="headerExpandBtn" aria-expanded="false" aria-controls="codex-hsc-chart-header" hidden>헤더 펼치기</button>',
         '      </div>',
         '      <div class="codex-hsc-svg-wrap" data-hsc-el="svgWrap"><canvas class="codex-hsc-canvas" data-hsc-el="canvas" role="img" aria-label="월별 누적 집행비 차트"></canvas></div>',
@@ -155389,6 +155577,7 @@ window.openAddNewProjectModal = function(editProject) {
         '      <div class="codex-hsc-avg-toolbar" data-hsc-el="avgToolbar" role="status" aria-live="polite"></div>',
         '      <div class="codex-hsc-tooltip" data-hsc-el="tooltip"></div>',
         '      <div class="codex-hsc-calc-banner" data-hsc-el="calcBanner"></div>',
+        '      <div class="codex-hsc-toast" data-hsc-el="toast" role="status" aria-live="polite"></div>',
         '    </div>',
         '    <div class="codex-hsc-scrubber" data-hsc-el="scrubber"></div>',
         '    <div class="codex-hsc-table-panel" data-hsc-el="tablePanel"></div>',
@@ -155651,21 +155840,63 @@ window.openAddNewProjectModal = function(editProject) {
       if (!panel) return;
       panel.classList.toggle('open', state.tableOpen);
       if (!state.tableOpen) return;
+      const cutoff = typeof model.cutoffMonthIdx === 'number' ? model.cutoffMonthIdx : 11;
+      const allChecked = state.activeMonths.size === 12;
+      let elapsedMatches = true;
+      for (let i = 0; i < 12; i++) {
+        const want = i <= cutoff;
+        if (state.activeMonths.has(i) !== want) { elapsedMatches = false; break; }
+      }
       const ths = MONTHS.map((m, idx) => `<th><label style="cursor:pointer;display:inline-flex;align-items:center;gap:2px;"><input type="checkbox" data-hsc-act="monthCheck" data-val="${idx}" ${state.activeMonths.has(idx) ? 'checked' : ''} />${m}</label></th>`).join('');
       const emptyRow = new Array(12).fill(null);
+      const calcActiveSum = (vals) => {
+        let sum = 0, cnt = 0;
+        for (let i = 0; i < 12; i++) {
+          if (!state.activeMonths.has(i)) continue;
+          const v = vals[i];
+          if (v !== null && v !== undefined && Number.isFinite(v)) { sum += v; cnt++; }
+        }
+        return cnt > 0 ? Math.round(sum) : null;
+      };
+      const execAvgMeta = model.dataGated ? null : computeMonthlyAvgMeta(model.chartMonthly.execB, state.activeMonths, cutoff);
+      const prevAvgMeta = model.dataGated ? null : computeMonthlyAvgMeta(model.chartMonthly.prevC, state.activeMonths, cutoff);
       const rowDefs = [
-        { label: `[${model.yy}] 월별 집행B`, vals: model.dataGated ? emptyRow : model.chartMonthly.execB, color: '#dc2626' },
-        { label: `[${model.yy}] 연간 누적 (1월~당월)`, vals: model.dataGated ? emptyRow : toCumulativeSeries(model.chartMonthly.execB), color: '#1d4ed8' },
-        { label: `[${model.prevYY || '전년'}] 월별 실적C`, vals: model.dataGated ? emptyRow : model.chartMonthly.prevC, color: '#475569' }
+        { label: `[${model.yy}] 월별 집행B`, vals: model.dataGated ? emptyRow : model.chartMonthly.execB, color: '#dc2626', isAvg: false, subtotal: model.dataGated ? null : calcActiveSum(model.chartMonthly.execB) },
+        { label: `[${model.yy}] 집행B 평균 (1~${cutoff + 1}월)`, vals: execAvgMeta ? execAvgMeta.seriesData : emptyRow, color: '#b91c1c', isAvg: true, subtotal: execAvgMeta ? execAvgMeta.meanVal : null },
+        { label: `[${model.yy}] 연간 누적 (1월~당월)`, vals: model.dataGated ? emptyRow : toCumulativeSeries(model.chartMonthly.execB), color: '#1d4ed8', isAvg: false, subtotal: model.dataGated ? null : calcActiveSum(model.chartMonthly.execB) },
+        { label: `[${model.prevYY || '전년'}] 월별 실적C`, vals: model.dataGated ? emptyRow : model.chartMonthly.prevC, color: '#475569', isAvg: false, subtotal: model.dataGated ? null : calcActiveSum(model.chartMonthly.prevC) },
+        { label: `[${model.prevYY || '전년'}] 실적C 평균 (1~${cutoff + 1}월)`, vals: prevAvgMeta ? prevAvgMeta.seriesData : emptyRow, color: '#64748b', isAvg: true, subtotal: prevAvgMeta ? prevAvgMeta.meanVal : null }
       ];
       if (model.targetMonthly.some(v => v !== null)) {
-        rowDefs.splice(1, 0, { label: `[${model.yy}] ${model.isCum ? '누적' : '월별'} 목표A`, vals: model.dataGated ? emptyRow : (model.isCum ? toCumulativeSeries(model.chartMonthly.targetA) : model.chartMonthly.targetA), color: '#2563eb' });
+        const tVals = model.isCum ? toCumulativeSeries(model.chartMonthly.targetA) : model.chartMonthly.targetA;
+        rowDefs.splice(2, 0, {
+          label: `[${model.yy}] ${model.isCum ? '누적' : '월별'} 목표A`,
+          vals: model.dataGated ? emptyRow : tVals,
+          color: '#2563eb',
+          isAvg: false,
+          subtotal: model.dataGated ? null : calcActiveSum(model.chartMonthly.targetA)
+        });
       }
       const trs = rowDefs.map(r => {
         const tds = r.vals.map(v => `<td>${v !== null && Number.isFinite(v) ? Math.round(v).toLocaleString('ko-KR') : '-'}</td>`).join('');
-        return `<tr><td style="color:${r.color}">${escHtml(r.label)}</td>${tds}</tr>`;
+        const subTxt = r.subtotal !== null && Number.isFinite(r.subtotal) ? Math.round(r.subtotal).toLocaleString('ko-KR') : '-';
+        return `<tr${r.isAvg ? ' class="is-avg-row"' : ''}><td style="color:${r.color}">${escHtml(r.label)}</td>${tds}<td class="is-subtotal">${subTxt}</td></tr>`;
       }).join('');
-      panel.innerHTML = `<table><thead><tr><th>구분</th>${ths}</tr></thead><tbody>${trs}</tbody></table>`;
+      const barHtml = [
+        '<div class="codex-hsc-table-bar">',
+        '  <div class="codex-hsc-table-bar-left">',
+        `    <label class="codex-hsc-table-chk"><input type="checkbox" data-hsc-act="tableSelectAll" data-hsc-el="tblAllChk" ${allChecked ? 'checked' : ''} />전체 월 (1~12월)</label>`,
+        `    <label class="codex-hsc-table-chk"><input type="checkbox" data-hsc-act="tableSelectElapsed" data-hsc-el="tblElapsedChk" ${elapsedMatches ? 'checked' : ''} />경과 월 (1~${cutoff + 1}월)</label>`,
+        '  </div>',
+        '  <div class="codex-hsc-table-bar-right">',
+        '    <button type="button" class="codex-hsc-table-btn" data-hsc-act="downloadTableExcel" title="현재 테이블을 Excel(.xlsx)로 저장">📊 Excel 저장</button>',
+        '    <button type="button" class="codex-hsc-table-btn" data-hsc-act="toggleTable" title="테이블 닫기">닫기 ✕</button>',
+        '  </div>',
+        '</div>'
+      ].join('');
+      panel.innerHTML = `${barHtml}<table><thead><tr><th>구분</th>${ths}<th class="is-subtotal">소계/평균</th></tr></thead><tbody>${trs}</tbody></table>`;
+      const allChk = panel.querySelector('[data-hsc-el="tblAllChk"]');
+      if (allChk) allChk.indeterminate = state.activeMonths.size > 0 && state.activeMonths.size < 12;
     }
 
     function formatMonthListSummary(pts) {
@@ -156270,8 +156501,16 @@ window.openAddNewProjectModal = function(editProject) {
         }
       }
       const yMax = calcNiceMaxY(maxVal);
-      const xForPos = (pos) => nCols === 1 ? padL + plotW / 2 : padL + (pos / (nCols - 1)) * plotW;
-      const yForVal = (val) => padT + plotH - (Math.max(0, val) / yMax) * plotH;
+      const zb = !model.dataGated ? state.zoomBox : null;
+      const maxColIdx = Math.max(1, nCols - 1);
+      const xMinPos = zb ? Math.max(0, Math.min(maxColIdx - 0.5, zb.xMinPos)) : 0;
+      const xMaxPos = zb ? Math.max(xMinPos + 0.5, Math.min(maxColIdx, zb.xMaxPos)) : maxColIdx;
+      const yMinVal = zb ? Math.max(0, zb.yMinVal) : 0;
+      const yMaxVal = zb ? Math.max(yMinVal + 1000000, zb.yMaxVal) : yMax;
+      const xSpanPos = Math.max(0.5, xMaxPos - xMinPos);
+      const ySpanVal = Math.max(1, yMaxVal - yMinVal);
+      const xForPos = (pos) => nCols === 1 ? padL + plotW / 2 : padL + ((pos - xMinPos) / xSpanPos) * plotW;
+      const yForVal = (val) => padT + plotH - ((val - yMinVal) / ySpanVal) * plotH;
 
       // Grid lines & Y-axis ticks
       const yTicks = isMob && plotH < 125 ? 4 : 5;
@@ -156279,7 +156518,7 @@ window.openAddNewProjectModal = function(editProject) {
       ctx.textBaseline = 'middle';
       ctx.font = `600 ${isMob ? 10 : 12}px ${fontFamily}`;
       for (let t = 0; t <= yTicks; t++) {
-        const val = (yMax / yTicks) * t;
+        const val = yMinVal + (ySpanVal / yTicks) * t;
         const y = Math.round(yForVal(val)) + 0.5;
         ctx.beginPath();
         ctx.moveTo(padL, y);
@@ -156289,7 +156528,8 @@ window.openAddNewProjectModal = function(editProject) {
         ctx.stroke();
         if (!model.dataGated) {
           ctx.fillStyle = '#475569';
-          ctx.fillText(formatAxisTick(val), padL - 7, y);
+          const tickTxt = (zb && state.unit === 'kor') ? formatAmount(val, 'kor', true) : formatAxisTick(val);
+          ctx.fillText(tickTxt, padL - 7, y);
         }
       }
 
@@ -156298,6 +156538,7 @@ window.openAddNewProjectModal = function(editProject) {
       ctx.textBaseline = 'alphabetic';
       const mismatchSet = new Set((model.reconciliation && (model.reconciliation.anyMismatchMonths || model.reconciliation.mismatchMonths)) || []);
       for (let pos = 0; pos < nCols; pos++) {
+        if (zb && (pos < xMinPos - 0.12 || pos > xMaxPos + 0.12)) continue;
         const mIdx = visibleIdx[pos];
         const x = xForPos(pos);
         ctx.beginPath();
@@ -156313,7 +156554,7 @@ window.openAddNewProjectModal = function(editProject) {
         ctx.fillText((isWarnM ? '⚠' : '') + (mIdx + 1) + '월', x, H - (isMob ? 6 : 8));
       }
 
-      lastPlotMetrics = { padL, padR, padT, padB, plotW, plotH, W, H, isMob };
+      lastPlotMetrics = { padL, padR, padT, padB, plotW, plotH, W, H, isMob, xMinPos, xMaxPos, yMinVal, yMaxVal, nCols, yMax };
       const plotBounds = {
         minX: padL + 4,
         maxX: W - padR - 4,
@@ -156325,12 +156566,19 @@ window.openAddNewProjectModal = function(editProject) {
         renderedPoints = [];
         renderedAvgLines = [];
         renderedAnnotations = [];
+        renderedPointLabelsCount = 0;
         renderedBarCount = 0;
         ctx.restore();
         return;
       }
 
       const plotObstacles = { segs: [], circles: [], bars: [], placed: [] };
+      if (zb) {
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(padL - 2, padT - 2, plotW + 4, plotH + 4);
+        ctx.clip();
+      }
 
       // Cumulative mode: subtle monthly facility stacked bars behind the 1월~당월 cumulative curve
       renderedBarCount = 0;
@@ -156539,6 +156787,9 @@ window.openAddNewProjectModal = function(editProject) {
           }
         }
       }
+
+      // Release zoom clip before rendering top annotation pills & drag preview
+      if (zb) ctx.restore();
 
       // =========================================================================
       // POST-SERIES TOP ANNOTATION LAYER
@@ -156819,6 +157070,78 @@ window.openAddNewProjectModal = function(editProject) {
         }
       }
 
+      // 5) Data-Point Value Labels (Benchmark label-pos control: off | auto | top | bottom | left | right)
+      renderedPointLabelsCount = 0;
+      if (state.labelPos && state.labelPos !== 'off' && renderedPoints.length > 0) {
+        const lblFontPx = isMob ? 9 : 10;
+        const lblH = isMob ? 14 : 16;
+        const prioOrder = (k) => k === 'execB' ? 0 : (k === 'targetA' ? 1 : (k === 'prevC' ? 2 : 3));
+        const ptsSorted = renderedPoints
+          .filter(p => !p.isReconWarn && p.x >= padL - 2 && p.x <= W - padR + 2 && p.y >= padT - 2 && p.y <= padT + plotH + 2)
+          .slice()
+          .sort((a, b) => prioOrder(a.seriesKey) - prioOrder(b.seriesKey));
+        ctx.save();
+        ctx.font = `700 ${lblFontPx}px ${fontFamily}`;
+        for (let pi = 0; pi < ptsSorted.length; pi++) {
+          const pt = ptsSorted[pi];
+          const txt = formatAmount(pt.value, state.unit, true);
+          const tw = Math.ceil(ctx.measureText(txt).width + 8);
+          const ownCircle = circleObstacleMap.get(pt.seriesKey + ':' + pt.monthIdx) || null;
+          let rect = null;
+          if (state.labelPos === 'auto') {
+            const placed = resolveCompactBadgeRect(pt.x, pt.y, pt.radius, tw, lblH, plotBounds, plotObstacles, ownCircle);
+            if (placed) {
+              const candRect = { x: placed.x, y: placed.y, w: tw, h: lblH };
+              const hitsPlaced = plotObstacles.placed.some(pr => rectIntersectsRect(candRect, pr, 1));
+              if (pt.seriesKey === 'execB' || !hitsPlaced) rect = candRect;
+            }
+          } else {
+            const gap = pt.radius + 4;
+            let lx = pt.x - tw / 2;
+            let ly = pt.y - gap - lblH;
+            if (state.labelPos === 'bottom') { lx = pt.x - tw / 2; ly = pt.y + gap; }
+            else if (state.labelPos === 'left') { lx = pt.x - gap - tw; ly = pt.y - lblH / 2; }
+            else if (state.labelPos === 'right') { lx = pt.x + gap; ly = pt.y - lblH / 2; }
+            rect = clampRectToBounds(lx, ly, tw, lblH, plotBounds);
+          }
+          if (!rect) continue;
+          const isRed = pt.seriesKey === 'execB';
+          const isBlue = pt.seriesKey === 'targetA';
+          const fg = isRed ? '#b91c1c' : (isBlue ? '#1d4ed8' : '#334155');
+          const brd = isRed ? 'rgba(220,38,38,0.35)' : (isBlue ? 'rgba(37,99,235,0.35)' : 'rgba(100,116,139,0.35)');
+          drawRoundedRect(ctx, rect.x, rect.y, rect.w, rect.h, 4);
+          ctx.fillStyle = 'rgba(255,255,255,0.90)';
+          ctx.fill();
+          ctx.strokeStyle = brd;
+          ctx.lineWidth = 0.85;
+          ctx.stroke();
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          ctx.fillStyle = fg;
+          ctx.fillText(txt, rect.x + rect.w / 2, rect.y + rect.h / 2 + 0.5);
+          plotObstacles.placed.push(rect);
+          renderedPointLabelsCount++;
+        }
+        ctx.restore();
+      }
+
+      // 6) Zoom Area Drag Selection Preview Box (translucent rose box + dashed border)
+      if (state.zoomPreview) {
+        const zp = state.zoomPreview;
+        const rx = Math.max(padL, Math.min(W - padR, Math.min(zp.x1, zp.x2)));
+        const ry = Math.max(padT, Math.min(padT + plotH, Math.min(zp.y1, zp.y2)));
+        const rw = Math.max(1, Math.min(W - padR, Math.max(zp.x1, zp.x2)) - rx);
+        const rh = Math.max(1, Math.min(padT + plotH, Math.max(zp.y1, zp.y2)) - ry);
+        ctx.save();
+        ctx.fillStyle = 'rgba(233, 30, 99, 0.12)';
+        ctx.fillRect(rx, ry, rw, rh);
+        ctx.setLineDash([5, 4]);
+        ctx.strokeStyle = 'rgba(225, 29, 72, 0.88)';
+        ctx.lineWidth = 1.8;
+        ctx.strokeRect(rx + 0.5, ry + 0.5, Math.max(0, rw - 1), Math.max(0, rh - 1));
+        ctx.restore();
+      }
+
       ctx.restore();
     }
 
@@ -156857,6 +157180,20 @@ window.openAddNewProjectModal = function(editProject) {
         expandBtn.setAttribute('aria-pressed', state.fullscreen ? 'true' : 'false');
         expandBtn.setAttribute('aria-label', state.fullscreen ? '차트 일반 화면으로 복원' : '차트 전체 화면으로 확대');
         expandBtn.title = state.fullscreen ? '일반 화면 복원 (- / ESC)' : '전체 화면 확대 (+)';
+      }
+      const zoomBtn = q('zoomBtn');
+      if (zoomBtn) {
+        const hideZoom = state.mobileView === 'vertical' || !!model.dataGated;
+        zoomBtn.hidden = hideZoom;
+        const isZ = !!state.zoomBox;
+        const isSel = !!state.zoomModeActive;
+        zoomBtn.classList.toggle('is-zoomed', isZ && !isSel);
+        zoomBtn.classList.toggle('is-selecting', isSel);
+        zoomBtn.setAttribute('aria-pressed', String(isZ || isSel));
+        zoomBtn.textContent = isSel ? '드래그 중 · 취소' : (isZ ? '↩ 확대 원복' : '🔍 확대');
+        zoomBtn.title = isSel
+          ? '그래프에서 확대할 영역을 드래그하세요 (클릭 또는 ESC로 취소)'
+          : (isZ ? '클릭 또는 ESC·더블클릭으로 원래 범위로 복원' : '그래프 영역 드래그 확대 시작');
       }
       const title = q('title');
       if (title) {
@@ -156934,6 +157271,11 @@ window.openAddNewProjectModal = function(editProject) {
         uiRoot.querySelectorAll('[data-hsc-act="unit"]').forEach(b => b.classList.toggle('active', b.dataset.val === state.unit));
         uiRoot.querySelectorAll('[data-hsc-act="calcMode"]').forEach(button => {
           const active = button.dataset.val === state.calcMode;
+          button.classList.toggle('active', active);
+          button.setAttribute('aria-pressed', String(active));
+        });
+        uiRoot.querySelectorAll('[data-hsc-act="labelPos"]').forEach(button => {
+          const active = button.dataset.val === state.labelPos;
           button.classList.toggle('active', active);
           button.setAttribute('aria-pressed', String(active));
         });
@@ -157662,6 +158004,11 @@ window.openAddNewProjectModal = function(editProject) {
 
     function downloadChartCsv(csv, fileName) {
       const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' });
+      triggerBlobDownload(blob, fileName);
+      showStatusToast(`${fileName} 저장 완료`, 'success', 2200);
+    }
+
+    function triggerBlobDownload(blob, fileName) {
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
@@ -157670,6 +158017,1089 @@ window.openAddNewProjectModal = function(editProject) {
       a.click();
       document.body.removeChild(a);
       setTimeout(() => URL.revokeObjectURL(url), 1000);
+    }
+
+    function dataUrlToUint8Array(dataUrl) {
+      if (!dataUrl || typeof dataUrl !== 'string') return null;
+      const commaIdx = dataUrl.indexOf(',');
+      if (commaIdx < 0) return null;
+      const b64 = dataUrl.slice(commaIdx + 1);
+      const bin = atob(b64);
+      const bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+      return bytes;
+    }
+
+    function captureWhiteBackedChartPngInfo() {
+      const canvas = q('canvas');
+      if (!canvas || !canvas.width || !canvas.height) return null;
+      const off = document.createElement('canvas');
+      off.width = canvas.width;
+      off.height = canvas.height;
+      const octx = off.getContext('2d');
+      if (!octx) return null;
+      octx.fillStyle = '#ffffff';
+      octx.fillRect(0, 0, off.width, off.height);
+      octx.drawImage(canvas, 0, 0);
+      const dataUrl = off.toDataURL('image/png');
+      const bytes = dataUrlToUint8Array(dataUrl);
+      if (!bytes || !bytes.length) return null;
+      return { dataUrl, bytes, width: off.width, height: off.height };
+    }
+
+    function captureWhiteBackedChartPng() {
+      const info = captureWhiteBackedChartPngInfo();
+      return info ? info.dataUrl : null;
+    }
+
+    function xmlEscOoxml(v) {
+      return String(v == null ? '' : v)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&apos;');
+    }
+
+    function excelColName(zeroBasedIdx) {
+      let n = zeroBasedIdx + 1;
+      let out = '';
+      while (n > 0) {
+        const rem = (n - 1) % 26;
+        out = String.fromCharCode(65 + rem) + out;
+        n = Math.floor((n - 1) / 26);
+      }
+      return out;
+    }
+
+    function excelSheetRef(name) {
+      return "'" + String(name).replace(/'/g, "''") + "'";
+    }
+
+    function parseCssColorToOoxml(cssColor, fallbackHex) {
+      const fb = (fallbackHex || '64748B').replace('#', '').toUpperCase();
+      const s = String(cssColor || '').trim();
+      if (!s) return { hex: fb, alpha: 100000 };
+      const hex6 = s.match(/^#([0-9a-fA-F]{6})$/);
+      if (hex6) return { hex: hex6[1].toUpperCase(), alpha: 100000 };
+      const hex3 = s.match(/^#([0-9a-fA-F]{3})$/);
+      if (hex3) {
+        const h = hex3[1].toUpperCase();
+        return { hex: h[0] + h[0] + h[1] + h[1] + h[2] + h[2], alpha: 100000 };
+      }
+      const rgba = s.match(/^rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)(?:\s*,\s*([\d.]+))?\s*\)$/i);
+      if (rgba) {
+        const toHex = (n) => Math.max(0, Math.min(255, Math.round(Number(n)))).toString(16).padStart(2, '0').toUpperCase();
+        const a = rgba[4] !== undefined ? Math.max(0, Math.min(1, Number(rgba[4]))) : 1;
+        return { hex: toHex(rgba[1]) + toHex(rgba[2]) + toHex(rgba[3]), alpha: Math.round(a * 100000) };
+      }
+      return { hex: fb, alpha: 100000 };
+    }
+
+    function ooxmlSolidFill(colorObj) {
+      const aTag = (colorObj && colorObj.alpha < 100000) ? `<a:alpha val="${colorObj.alpha}"/>` : '';
+      return `<a:solidFill><a:srgbClr val="${colorObj.hex}">${aTag}</a:srgbClr></a:solidFill>`;
+    }
+
+    function mapDashToOoxml(dashStr) {
+      const s = String(dashStr || '').trim();
+      if (!s) return 'solid';
+      const parts = s.split(/\s+/).map(Number).filter(Number.isFinite);
+      if (!parts.length) return 'solid';
+      if (parts[0] >= 8) return 'lgDash';
+      if (parts[0] >= 5) return 'dash';
+      if (parts[0] >= 3) return 'sysDash';
+      return 'sysDot';
+    }
+
+    function mapMarkerToOoxml(markerStr, isAvg) {
+      if (isAvg || !markerStr || markerStr === 'none') return 'none';
+      if (markerStr === 'rect' || markerStr === 'square') return 'square';
+      if (markerStr === 'triangle') return 'triangle';
+      return 'circle';
+    }
+
+    function getUnitExcelNumberFormat(unit) {
+      if (unit === 'million') return '#,##0.0,,"백만원"';
+      if (unit === 'thousand') return '#,##0,"천원"';
+      return '#,##0"원"';
+    }
+
+    function getUnitDisplayName(unit) {
+      if (unit === 'million') return '백만원';
+      if (unit === 'thousand') return '천원';
+      if (unit === 'won') return '원';
+      return '한글(원)';
+    }
+
+    function getLabelPosDisplayName(pos) {
+      const map = { off: '숨김', auto: '자동', top: '위', bottom: '아래', left: '왼쪽', right: '오른쪽' };
+      return map[pos] || '숨김';
+    }
+
+    function cfbReadText(pkg, relPath) {
+      const entry = window.XLSX.CFB.find(pkg, 'Root Entry/' + relPath);
+      if (!entry || !entry.content) throw new Error('XLSX 패키지 경로 누락: ' + relPath);
+      return new TextDecoder('utf-8').decode(entry.content);
+    }
+
+    function cfbWriteEntry(pkg, relPath, content) {
+      const fullPath = 'Root Entry/' + relPath;
+      const existing = window.XLSX.CFB.find(pkg, fullPath);
+      if (existing) window.XLSX.CFB.utils.cfb_del(pkg, fullPath);
+      const bytes = typeof content === 'string' ? new TextEncoder().encode(content) : content;
+      window.XLSX.CFB.utils.cfb_add(pkg, fullPath, bytes);
+    }
+
+    function xmlInsertBefore(xml, closingTag, addition) {
+      const idx = xml.lastIndexOf(closingTag);
+      if (idx < 0) throw new Error('OOXML 태그 누락: ' + closingTag);
+      return xml.slice(0, idx) + addition + xml.slice(idx);
+    }
+
+    function xmlInsertBeforeWorksheetEnd(sheetXml, addition) {
+      const markers = ['<tableParts', '<extLst', '</worksheet>'];
+      for (let i = 0; i < markers.length; i++) {
+        const idx = sheetXml.indexOf(markers[i]);
+        if (idx >= 0) return sheetXml.slice(0, idx) + addition + sheetXml.slice(idx);
+      }
+      return sheetXml + addition;
+    }
+
+    function xmlSetCellStyle(sheetXml, address, styleIdx) {
+      const escAddr = String(address || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const re = new RegExp('(<c\\b[^>]*\\br="' + escAddr + '"[^>]*)(>)');
+      return sheetXml.replace(re, (m, open, close) => open.replace(/\s+s="\d+"/, '') + ' s="' + styleIdx + '"' + close);
+    }
+
+    function buildLinkedSpendStylesXml() {
+      // Style indices:
+      // 0: Normal (맑은 고딕 10)
+      // 1: Title Banner (14pt bold navy)
+      // 2: Subtitle / Guide Note (9.5pt italic slate)
+      // 3: Table Header (10pt bold white on #1E3A8A)
+      // 4: Month / Row Label (10pt bold #1E293B on #F8FAFC, bordered)
+      // 5: Editable Input Number (10pt #0F172A on #FFF9DB yellow, #,##0, bordered)
+      // 6: Live Formula Number (10pt #1D4ED8 on #EFF6FF light-blue, #,##0, bordered)
+      // 7: Summary Footer Number (10pt bold #0F172A on #E2E8F0, #,##0, bordered)
+      // 8: KPI Label (9.5pt bold #475569 on #F1F5F9, bordered)
+      // 9: KPI Value Number (12pt bold #B91C1C on #FFFFFF, #,##0"원", bordered)
+      // 10: KPI Value Text (11pt bold #0F172A on #FFFFFF, bordered)
+      // 11: Settings Key (9.5pt bold #1E3A8A on #EEF2FF, bordered)
+      // 12: Settings Value (9.5pt #1E293B on #FFFFFF, bordered)
+      // 13: Summary Footer Label (10pt bold #0F172A on #E2E8F0, bordered)
+      // 14: Average Formula Number (9.5pt italic #B91C1C on #FEF2F2, #,##0, bordered)
+      // 15: KPI Value Blue Number (12pt bold #1D4ED8 on #FFFFFF, #,##0"원", bordered)
+      return '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+        '<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">' +
+        '<numFmts count="2">' +
+        '<numFmt numFmtId="164" formatCode="#,##0;[Red]-#,##0;-"/>' +
+        '<numFmt numFmtId="165" formatCode="#,##0&quot;원&quot;;[Red]-#,##0&quot;원&quot;;0&quot;원&quot;"/>' +
+        '</numFmts>' +
+        '<fonts count="10">' +
+        '<font><sz val="10"/><color rgb="FF0F172A"/><name val="맑은 고딕"/><family val="3"/></font>' +
+        '<font><b/><sz val="14"/><color rgb="FF1E3A8A"/><name val="맑은 고딕"/><family val="3"/></font>' +
+        '<font><i/><sz val="9.5"/><color rgb="FF475569"/><name val="맑은 고딕"/><family val="3"/></font>' +
+        '<font><b/><sz val="10"/><color rgb="FFFFFFFF"/><name val="맑은 고딕"/><family val="3"/></font>' +
+        '<font><b/><sz val="10"/><color rgb="FF1E293B"/><name val="맑은 고딕"/><family val="3"/></font>' +
+        '<font><sz val="10"/><color rgb="FF1D4ED8"/><name val="맑은 고딕"/><family val="3"/></font>' +
+        '<font><b/><sz val="12"/><color rgb="FFB91C1C"/><name val="맑은 고딕"/><family val="3"/></font>' +
+        '<font><b/><sz val="9.5"/><color rgb="FF475569"/><name val="맑은 고딕"/><family val="3"/></font>' +
+        '<font><i/><sz val="9.5"/><color rgb="FFB91C1C"/><name val="맑은 고딕"/><family val="3"/></font>' +
+        '<font><b/><sz val="12"/><color rgb="FF1D4ED8"/><name val="맑은 고딕"/><family val="3"/></font>' +
+        '</fonts>' +
+        '<fills count="10">' +
+        '<fill><patternFill patternType="none"/></fill>' +
+        '<fill><patternFill patternType="gray125"/></fill>' +
+        '<fill><patternFill patternType="solid"><fgColor rgb="FF1E3A8A"/><bgColor indexed="64"/></patternFill></fill>' +
+        '<fill><patternFill patternType="solid"><fgColor rgb="FFF8FAFC"/><bgColor indexed="64"/></patternFill></fill>' +
+        '<fill><patternFill patternType="solid"><fgColor rgb="FFFFF9DB"/><bgColor indexed="64"/></patternFill></fill>' +
+        '<fill><patternFill patternType="solid"><fgColor rgb="FFEFF6FF"/><bgColor indexed="64"/></patternFill></fill>' +
+        '<fill><patternFill patternType="solid"><fgColor rgb="FFE2E8F0"/><bgColor indexed="64"/></patternFill></fill>' +
+        '<fill><patternFill patternType="solid"><fgColor rgb="FFF1F5F9"/><bgColor indexed="64"/></patternFill></fill>' +
+        '<fill><patternFill patternType="solid"><fgColor rgb="FFEEF2FF"/><bgColor indexed="64"/></patternFill></fill>' +
+        '<fill><patternFill patternType="solid"><fgColor rgb="FFFEF2F2"/><bgColor indexed="64"/></patternFill></fill>' +
+        '</fills>' +
+        '<borders count="2">' +
+        '<border><left/><right/><top/><bottom/><diagonal/></border>' +
+        '<border><left style="thin"><color rgb="FFCBD5E1"/></left><right style="thin"><color rgb="FFCBD5E1"/></right><top style="thin"><color rgb="FFCBD5E1"/></top><bottom style="thin"><color rgb="FFCBD5E1"/></bottom><diagonal/></border>' +
+        '</borders>' +
+        '<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>' +
+        '<cellXfs count="16">' +
+        '<xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>' +
+        '<xf numFmtId="0" fontId="1" fillId="0" borderId="0" xfId="0" applyFont="1" applyAlignment="1"><alignment horizontal="left" vertical="center"/></xf>' +
+        '<xf numFmtId="0" fontId="2" fillId="0" borderId="0" xfId="0" applyFont="1" applyAlignment="1"><alignment horizontal="left" vertical="center"/></xf>' +
+        '<xf numFmtId="0" fontId="3" fillId="2" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center" wrapText="1"/></xf>' +
+        '<xf numFmtId="0" fontId="4" fillId="3" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf>' +
+        '<xf numFmtId="164" fontId="0" fillId="4" borderId="1" xfId="0" applyNumberFormat="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="right" vertical="center"/></xf>' +
+        '<xf numFmtId="164" fontId="5" fillId="5" borderId="1" xfId="0" applyNumberFormat="1" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="right" vertical="center"/></xf>' +
+        '<xf numFmtId="164" fontId="4" fillId="6" borderId="1" xfId="0" applyNumberFormat="1" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="right" vertical="center"/></xf>' +
+        '<xf numFmtId="0" fontId="7" fillId="7" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf>' +
+        '<xf numFmtId="165" fontId="6" fillId="0" borderId="1" xfId="0" applyNumberFormat="1" applyFont="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf>' +
+        '<xf numFmtId="0" fontId="4" fillId="0" borderId="1" xfId="0" applyFont="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf>' +
+        '<xf numFmtId="0" fontId="4" fillId="8" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="left" vertical="center"/></xf>' +
+        '<xf numFmtId="0" fontId="0" fillId="0" borderId="1" xfId="0" applyBorder="1" applyAlignment="1"><alignment horizontal="left" vertical="center" wrapText="1"/></xf>' +
+        '<xf numFmtId="0" fontId="4" fillId="6" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf>' +
+        '<xf numFmtId="164" fontId="8" fillId="9" borderId="1" xfId="0" applyNumberFormat="1" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="right" vertical="center"/></xf>' +
+        '<xf numFmtId="165" fontId="9" fillId="0" borderId="1" xfId="0" applyNumberFormat="1" applyFont="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf>' +
+        '</cellXfs>' +
+        '<cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles>' +
+        '<tableStyles count="0" defaultTableStyle="TableStyleMedium9" defaultPivotStyle="PivotStyleMedium4"/></styleSheet>';
+    }
+
+    function buildLinkedChartXml(spec) {
+      const sheetRef = excelSheetRef(spec.dataSheetName);
+      const valNumFmt = getUnitExcelNumberFormat(spec.unit);
+      const catStartRow = spec.chartStartRow;
+      const catEndRow = spec.chartEndRow;
+      const catFormula = `${sheetRef}!$A$${catStartRow}:$A$${catEndRow}`;
+      const catCache = '<c:strCache><c:ptCount val="' + spec.chartMonths.length + '"/>' +
+        spec.chartMonths.map((lbl, idx) => `<c:pt idx="${idx}"><c:v>${xmlEscOoxml(lbl)}</c:v></c:pt>`).join('') +
+        '</c:strCache>';
+      const catXml = `<c:cat><c:strRef><c:f>${xmlEscOoxml(catFormula)}</c:f>${catCache}</c:strRef></c:cat>`;
+
+      const buildNumRefXml = (colIdx, vals) => {
+        const colLtr = excelColName(colIdx);
+        const f = `${sheetRef}!$${colLtr}$${catStartRow}:$${colLtr}$${catEndRow}`;
+        const pts = vals.map((v, idx) => (v !== null && v !== undefined && Number.isFinite(v))
+          ? `<c:pt idx="${idx}"><c:v>${Math.round(v)}</c:v></c:pt>`
+          : '').join('');
+        return `<c:val><c:numRef><c:f>${xmlEscOoxml(f)}</c:f><c:numCache><c:formatCode>${xmlEscOoxml(valNumFmt)}</c:formatCode><c:ptCount val="${vals.length}"/>${pts}</c:numCache></c:numRef></c:val>`;
+      };
+
+      const buildTxXml = (colIdx, title) => {
+        const colLtr = excelColName(colIdx);
+        const f = `${sheetRef}!$${colLtr}$${spec.headerRow}`;
+        return `<c:tx><c:strRef><c:f>${xmlEscOoxml(f)}</c:f><c:strCache><c:ptCount val="1"/><c:pt idx="0"><c:v>${xmlEscOoxml(title)}</c:v></c:pt></c:strCache></c:strRef></c:tx>`;
+      };
+
+      const dLblPosMap = { auto: 't', top: 't', bottom: 'b', left: 'l', right: 'r' };
+      const buildLineDLblsXml = (isAvg) => {
+        if (isAvg || !spec.labelPos || spec.labelPos === 'off') {
+          return '<c:dLbls><c:showLegendKey val="0"/><c:showVal val="0"/><c:showCatName val="0"/><c:showSerName val="0"/><c:showPercent val="0"/><c:showBubbleSize val="0"/></c:dLbls>';
+        }
+        const pos = dLblPosMap[spec.labelPos] || 't';
+        return `<c:dLbls><c:numFmt formatCode="${xmlEscOoxml(valNumFmt)}" sourceLinked="0"/><c:dLblPos val="${pos}"/><c:showLegendKey val="0"/><c:showVal val="1"/><c:showCatName val="0"/><c:showSerName val="0"/><c:showPercent val="0"/><c:showBubbleSize val="0"/></c:dLbls>`;
+      };
+
+      let serIdx = 0;
+      let barXml = '';
+      if (spec.barSeries.length > 0) {
+        const barSerXmls = spec.barSeries.map((bs) => {
+          const idx = serIdx++;
+          const colObj = parseCssColorToOoxml(bs.color, '94A3B8');
+          const spPr = `<c:spPr>${ooxmlSolidFill(colObj)}<a:ln><a:noFill/></a:ln></c:spPr>`;
+          const dLbls = '<c:dLbls><c:showLegendKey val="0"/><c:showVal val="0"/><c:showCatName val="0"/><c:showSerName val="0"/><c:showPercent val="0"/><c:showBubbleSize val="0"/></c:dLbls>';
+          return `<c:ser><c:idx val="${idx}"/><c:order val="${idx}"/>${buildTxXml(bs.colIdx, bs.name)}${spPr}<c:invertIfNegative val="0"/>${dLbls}${catXml}${buildNumRefXml(bs.colIdx, bs.chartVals)}</c:ser>`;
+        }).join('');
+        barXml = `<c:barChart><c:barDir val="col"/><c:grouping val="stacked"/><c:varyColors val="0"/>${barSerXmls}<c:gapWidth val="120"/><c:overlap val="100"/><c:axId val="48650112"/><c:axId val="48672768"/></c:barChart>`;
+      }
+
+      const lineSerXmls = spec.lineSeries.map((ls) => {
+        const idx = serIdx++;
+        const colObj = parseCssColorToOoxml(ls.color, 'FF0000');
+        const widthEmu = Math.max(12700, Math.min(44450, Math.round((ls.width || 2.5) * 9525)));
+        const prstDash = mapDashToOoxml(ls.dash);
+        const spPr = `<c:spPr><a:ln w="${widthEmu}" cap="rnd">${ooxmlSolidFill(colObj)}<a:prstDash val="${prstDash}"/></a:ln></c:spPr>`;
+        const mkSym = mapMarkerToOoxml(ls.marker, ls.isAvg);
+        const mkSize = Math.max(5, Math.min(9, Math.round((ls.radius || 5) + 1.5)));
+        const markerXml = mkSym === 'none'
+          ? '<c:marker><c:symbol val="none"/></c:marker>'
+          : `<c:marker><c:symbol val="${mkSym}"/><c:size val="${mkSize}"/><c:spPr><a:solidFill><a:srgbClr val="FFFFFF"/></a:solidFill><a:ln w="19050">${ooxmlSolidFill(colObj)}</a:ln></c:spPr></c:marker>`;
+        const smoothVal = ls.isAvg ? '0' : '1';
+        return `<c:ser><c:idx val="${idx}"/><c:order val="${idx}"/>${buildTxXml(ls.colIdx, ls.name)}${spPr}${markerXml}${buildLineDLblsXml(ls.isAvg)}${catXml}${buildNumRefXml(ls.colIdx, ls.chartVals)}<c:smooth val="${smoothVal}"/></c:ser>`;
+      }).join('');
+
+      const lineXml = `<c:lineChart><c:grouping val="standard"/><c:varyColors val="0"/>${lineSerXmls}<c:marker val="1"/><c:smooth val="0"/><c:axId val="48650112"/><c:axId val="48672768"/></c:lineChart>`;
+
+      const catOrient = spec.reversed ? 'maxMin' : 'minMax';
+      const catCrosses = spec.reversed ? 'max' : 'autoZero';
+      const valScaling = spec.zoomY
+        ? `<c:scaling><c:orientation val="minMax"/><c:max val="${Math.round(spec.zoomY.max)}"/><c:min val="${Math.round(spec.zoomY.min)}"/></c:scaling>`
+        : '<c:scaling><c:orientation val="minMax"/><c:min val="0"/></c:scaling>';
+
+      const catAxXml =
+        `<c:catAx><c:axId val="48650112"/><c:scaling><c:orientation val="${catOrient}"/></c:scaling><c:delete val="0"/><c:axPos val="b"/>` +
+        `<c:majorGridlines><c:spPr><a:ln w="6350"><a:solidFill><a:srgbClr val="F1F5F9"/></a:solidFill></a:ln></c:spPr></c:majorGridlines>` +
+        `<c:tickLblPos val="low"/>` +
+        `<c:spPr><a:ln w="9525"><a:solidFill><a:srgbClr val="CBD5E1"/></a:solidFill></a:ln></c:spPr>` +
+        `<c:txPr><a:bodyPr/><a:lstStyle/><a:p><a:pPr><a:defRPr sz="1000" b="1"><a:solidFill><a:srgbClr val="334155"/></a:solidFill><a:latin typeface="맑은 고딕"/><a:ea typeface="맑은 고딕"/></a:defRPr></a:pPr><a:endParaRPr lang="ko-KR"/></a:p></c:txPr>` +
+        `<c:crossAx val="48672768"/><c:crosses val="${catCrosses}"/><c:auto val="1"/><c:lblAlgn val="ctr"/><c:lblOffset val="100"/></c:catAx>`;
+
+      const valAxXml =
+        `<c:valAx><c:axId val="48672768"/>${valScaling}<c:delete val="0"/><c:axPos val="l"/>` +
+        `<c:majorGridlines><c:spPr><a:ln w="9525"><a:solidFill><a:srgbClr val="E2E8F0"/></a:solidFill></a:ln></c:spPr></c:majorGridlines>` +
+        `<c:numFmt formatCode="${xmlEscOoxml(valNumFmt)}" sourceLinked="0"/><c:tickLblPos val="nextTo"/>` +
+        `<c:spPr><a:ln w="9525"><a:solidFill><a:srgbClr val="CBD5E1"/></a:solidFill></a:ln></c:spPr>` +
+        `<c:txPr><a:bodyPr/><a:lstStyle/><a:p><a:pPr><a:defRPr sz="950" b="1"><a:solidFill><a:srgbClr val="475569"/></a:solidFill><a:latin typeface="맑은 고딕"/><a:ea typeface="맑은 고딕"/></a:defRPr></a:pPr><a:endParaRPr lang="ko-KR"/></a:p></c:txPr>` +
+        `<c:crossAx val="48650112"/><c:crosses val="autoZero"/><c:crossBetween val="between"/></c:valAx>`;
+
+      const titleXml =
+        '<c:title><c:tx><c:rich><a:bodyPr/><a:lstStyle/>' +
+        `<a:p><a:pPr algn="ctr"/><a:r><a:rPr lang="ko-KR" sz="1350" b="1"><a:solidFill><a:srgbClr val="1E3A8A"/></a:solidFill><a:latin typeface="맑은 고딕"/><a:ea typeface="맑은 고딕"/></a:rPr><a:t>${xmlEscOoxml(spec.chartTitle)}</a:t></a:r><a:endParaRPr lang="ko-KR" sz="1350"/></a:p>` +
+        `<a:p><a:pPr algn="ctr"/><a:r><a:rPr lang="ko-KR" sz="900"><a:solidFill><a:srgbClr val="64748B"/></a:solidFill><a:latin typeface="맑은 고딕"/><a:ea typeface="맑은 고딕"/></a:rPr><a:t>${xmlEscOoxml(spec.chartSubtitle)}</a:t></a:r><a:endParaRPr lang="ko-KR" sz="900"/></a:p>` +
+        '</c:rich></c:tx><c:layout/><c:overlay val="0"/></c:title>';
+
+      const legendXml = spec.legendCollapsed
+        ? '<c:legend><c:delete val="1"/></c:legend>'
+        : '<c:legend><c:legendPos val="r"/><c:layout/><c:overlay val="0"/><c:txPr><a:bodyPr/><a:lstStyle/><a:p><a:pPr><a:defRPr sz="950" b="1"><a:solidFill><a:srgbClr val="1E293B"/></a:solidFill><a:latin typeface="맑은 고딕"/><a:ea typeface="맑은 고딕"/></a:defRPr></a:pPr><a:endParaRPr lang="ko-KR"/></a:p></c:txPr></c:legend>';
+
+      return '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+        '<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">' +
+        '<c:date1904 val="0"/><c:lang val="ko-KR"/><c:roundedCorners val="0"/>' +
+        '<c:spPr><a:solidFill><a:srgbClr val="FFFFFF"/></a:solidFill><a:ln w="9525"><a:solidFill><a:srgbClr val="CBD5E1"/></a:solidFill></a:ln></c:spPr>' +
+        `<c:chart>${titleXml}<c:autoTitleDeleted val="0"/>` +
+        `<c:plotArea><c:layout/>${barXml}${lineXml}${catAxXml}${valAxXml}<c:spPr><a:solidFill><a:srgbClr val="FFFFFF"/></a:solidFill><a:ln w="6350"><a:solidFill><a:srgbClr val="E2E8F0"/></a:solidFill></a:ln></c:spPr></c:plotArea>` +
+        `${legendXml}<c:plotVisOnly val="1"/><c:dispBlanksAs val="gap"/><c:showDLblsOverMax val="0"/></c:chart>` +
+        '<c:printSettings><c:headerFooter/><c:pageMargins b="0.75" l="0.7" r="0.7" t="0.75" header="0.3" footer="0.3"/><c:pageSetup/></c:printSettings>' +
+        '</c:chartSpace>';
+    }
+
+    function buildLinkedChartDrawingXml() {
+      return '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+        '<xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">' +
+        '<xdr:twoCellAnchor>' +
+        '<xdr:from><xdr:col>0</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>6</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from>' +
+        '<xdr:to><xdr:col>14</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>32</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:to>' +
+        '<xdr:graphicFrame macro="">' +
+        '<xdr:nvGraphicFramePr><xdr:cNvPr id="2" name="월별 집행비 실시간 연동 차트"/><xdr:cNvGraphicFramePr/></xdr:nvGraphicFramePr>' +
+        '<xdr:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/></xdr:xfrm>' +
+        '<a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/chart">' +
+        '<c:chart xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" r:id="rId1"/>' +
+        '</a:graphicData></a:graphic>' +
+        '</xdr:graphicFrame><xdr:clientData/></xdr:twoCellAnchor></xdr:wsDr>';
+    }
+
+    function buildPngSnapshotDrawingXml(pngInfo) {
+      const targetW = Math.min(980, Math.max(480, Math.round((pngInfo.width || 960) / Math.max(1, lastCanvasDpr || 1))));
+      const ratio = pngInfo.width > 0 ? (pngInfo.height / pngInfo.width) : 0.42;
+      const targetH = Math.max(220, Math.round(targetW * ratio));
+      const cx = targetW * 9525;
+      const cy = targetH * 9525;
+      return '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+        '<xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">' +
+        '<xdr:oneCellAnchor>' +
+        '<xdr:from><xdr:col>0</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>3</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from>' +
+        `<xdr:ext cx="${cx}" cy="${cy}"/>` +
+        '<xdr:pic><xdr:nvPicPr><xdr:cNvPr id="3" name="브라우저 화면 원본 스냅샷"/><xdr:cNvPicPr><a:picLocks noChangeAspect="1"/></xdr:cNvPicPr></xdr:nvPicPr>' +
+        '<xdr:blipFill><a:blip xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" r:embed="rId1"/><a:stretch><a:fillRect/></a:stretch></xdr:blipFill>' +
+        `<xdr:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="${cx}" cy="${cy}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:ln><a:noFill/></a:ln></xdr:spPr>` +
+        '</xdr:pic><xdr:clientData/></xdr:oneCellAnchor></xdr:wsDr>';
+    }
+
+    function buildLinkedSpendChartWorkbookBytes(model, tableOnly) {
+      if (!window.XLSX || !window.XLSX.utils || !window.XLSX.CFB || !window.XLSX.CFB.utils) return null;
+      const DATA_SHEET = '연동 데이터';
+      const CHART_SHEET = '연동 차트';
+      const THIRD_SHEET = tableOnly ? '월별 테이블' : '화면 원본';
+      const HEADER_ROW = 4;
+      const DATA_START_ROW = 5;
+
+      // Active months in ascending chronological order so Excel cumulative SUM($X$5:X5) works naturally
+      const exportMonths = [];
+      for (let m = 0; m < 12; m++) {
+        if (state.activeMonths.has(m)) exportMonths.push(m);
+      }
+      if (!exportMonths.length) {
+        for (let m = 0; m < 12; m++) exportMonths.push(m);
+      }
+      const DATA_END_ROW = DATA_START_ROW + exportMonths.length - 1;
+      const SUM_ROW = DATA_END_ROW + 1;
+      const AVG_ROW = DATA_END_ROW + 2;
+      const cutoff = typeof model.cutoffMonthIdx === 'number' ? model.cutoffMonthIdx : 11;
+      const elapsedPos = [];
+      for (let i = 0; i < exportMonths.length; i++) {
+        if (exportMonths[i] <= cutoff) elapsedPos.push(i);
+      }
+      const elapsedCount = Math.max(1, elapsedPos.length);
+      const elapsedStartRow = DATA_START_ROW + (elapsedPos.length ? elapsedPos[0] : 0);
+      const elapsedEndRow = DATA_START_ROW + (elapsedPos.length ? elapsedPos[elapsedPos.length - 1] : 0);
+
+      // Determine visible series and their base dependencies strictly matching screen!
+      const visibleSeries = model.series.filter(ds => !ds.hidden);
+      const seriesByKey = new Map();
+      for (let i = 0; i < model.series.length; i++) seriesByKey.set(model.series[i].key, model.series[i]);
+      const neededBaseKeys = [];
+      const addBaseKey = (k) => { if (k && !neededBaseKeys.includes(k) && seriesByKey.has(k)) neededBaseKeys.push(k); };
+      addBaseKey('execB');
+      for (let i = 0; i < visibleSeries.length; i++) {
+        const ds = visibleSeries[i];
+        if (!ds.isAvg) addBaseKey(ds.key);
+        else addBaseKey(ds.key.replace(/Avg$/, ''));
+      }
+
+      // Build column definitions for '연동 데이터'
+      // kinds: 'month' | 'input' | 'formula' | 'avgFormula' | 'cumFormula' | 'cumAvgFormula'
+      const cols = [{ key: 'month', header: '월', kind: 'month', width: 10 }];
+      const baseInputColByKey = new Map();
+      const baseFormulaOrInputColByKey = new Map();
+      const barSeriesSpecs = [];
+      const lineSeriesSpecs = [];
+
+      const isCumLive = !!(model.isCum && model.useLive && !model.targetOnly);
+      if (isCumLive) {
+        const facDefs = [
+          { key: 'fac_dorm', header: '기숙사 (월별 입력)', name: '기숙사', arr: model.live.dorm, color: 'rgba(37,99,235,0.35)' },
+          { key: 'fac_housing', header: '사택 (월별 입력)', name: '사택', arr: model.live.housing, color: 'rgba(13,148,136,0.35)' },
+          { key: 'fac_common', header: '공용 (월별 입력)', name: '공용', arr: model.live.common, color: 'rgba(148,163,184,0.38)' }
+        ];
+        const facStartCol = cols.length;
+        for (let fi = 0; fi < facDefs.length; fi++) {
+          const fd = facDefs[fi];
+          const colIdx = cols.length;
+          cols.push({ key: fd.key, header: fd.header, kind: 'input', rawArr: fd.arr, isFacility: true, width: 17 });
+          barSeriesSpecs.push({ colIdx, name: fd.name, color: fd.color, vals: exportMonths.map(m => (m <= cutoff && fd.arr[m] > 0) ? Math.round(fd.arr[m]) : null) });
+        }
+        const facEndCol = cols.length - 1;
+        const execMonthColIdx = cols.length;
+        cols.push({
+          key: 'execB_monthly_sum',
+          header: `[${model.yy}] 월별 집행B (합계)`,
+          kind: 'facSumFormula',
+          facStartCol,
+          facEndCol,
+          rawArr: model.chartMonthly.execB,
+          width: 21
+        });
+        baseInputColByKey.set('execB', execMonthColIdx);
+        baseFormulaOrInputColByKey.set('execB', execMonthColIdx);
+      }
+
+      // Add editable monthly input columns for every needed base series
+      for (let bi = 0; bi < neededBaseKeys.length; bi++) {
+        const bk = neededBaseKeys[bi];
+        if (baseInputColByKey.has(bk)) continue;
+        const ds = seriesByKey.get(bk);
+        const rawArr = ds.rawMonthly || ds.data || new Array(12).fill(null);
+        const colIdx = cols.length;
+        const colHeader = model.isCum ? `${ds.label.replace('누적 ', '월별 ')} (입력)` : ds.label;
+        cols.push({
+          key: bk + '_input',
+          baseKey: bk,
+          header: colHeader,
+          kind: 'input',
+          rawArr,
+          width: Math.max(17, colHeader.length + 4)
+        });
+        baseInputColByKey.set(bk, colIdx);
+        baseFormulaOrInputColByKey.set(bk, colIdx);
+      }
+
+      // Now bind EVERY visible screen series in exact screen order (lineSeriesSpecs)
+      const chartColBySeriesKey = new Map();
+      for (let si = 0; si < visibleSeries.length; si++) {
+        const ds = visibleSeries[si];
+        if (!ds.isAvg) {
+          if (!model.isCum) {
+            const colIdx = baseInputColByKey.get(ds.key);
+            chartColBySeriesKey.set(ds.key, colIdx);
+            lineSeriesSpecs.push({
+              key: ds.key,
+              colIdx,
+              name: ds.label,
+              color: ds.color,
+              width: ds.width,
+              dash: ds.dash,
+              marker: ds.marker,
+              radius: ds.radius,
+              isAvg: false,
+              vals: exportMonths.map(m => (ds.data[m] !== null && ds.data[m] !== undefined && Number.isFinite(ds.data[m])) ? Math.round(ds.data[m]) : null)
+            });
+          } else {
+            const srcColIdx = baseFormulaOrInputColByKey.get(ds.key);
+            const colIdx = cols.length;
+            cols.push({
+              key: ds.key + '_cum',
+              baseKey: ds.key,
+              header: ds.label,
+              kind: 'cumFormula',
+              srcColIdx,
+              rawArr: ds.data,
+              width: Math.max(18, ds.label.length + 4)
+            });
+            chartColBySeriesKey.set(ds.key, colIdx);
+            lineSeriesSpecs.push({
+              key: ds.key,
+              colIdx,
+              name: ds.label,
+              color: ds.color,
+              width: ds.width,
+              dash: ds.dash,
+              marker: ds.marker,
+              radius: ds.radius,
+              isAvg: false,
+              vals: exportMonths.map(m => (ds.data[m] !== null && ds.data[m] !== undefined && Number.isFinite(ds.data[m])) ? Math.round(ds.data[m]) : null)
+            });
+          }
+        } else {
+          const parentKey = ds.key.replace(/Avg$/, '');
+          const srcColIdx = baseFormulaOrInputColByKey.get(parentKey);
+          if (srcColIdx === undefined) continue;
+          const colIdx = cols.length;
+          cols.push({
+            key: ds.key,
+            baseKey: parentKey,
+            header: ds.label,
+            kind: model.isCum ? 'cumAvgFormula' : 'avgFormula',
+            srcColIdx,
+            rawArr: ds.data,
+            width: Math.max(20, ds.label.length + 4)
+          });
+          chartColBySeriesKey.set(ds.key, colIdx);
+          lineSeriesSpecs.push({
+            key: ds.key,
+            colIdx,
+            name: ds.label,
+            color: ds.color,
+            width: ds.width,
+            dash: ds.dash,
+            marker: 'none',
+            radius: 0,
+            isAvg: true,
+            vals: exportMonths.map(m => (ds.data[m] !== null && ds.data[m] !== undefined && Number.isFinite(ds.data[m])) ? Math.round(ds.data[m]) : null)
+          });
+        }
+      }
+
+      // Guard: Excel rejects a <c:lineChart> with 0 <c:ser> entries if user hid every single series
+      if (lineSeriesSpecs.length === 0 && seriesByKey.has('execB')) {
+        const execDs = seriesByKey.get('execB');
+        const colIdx = baseFormulaOrInputColByKey.get('execB');
+        if (colIdx !== undefined) {
+          lineSeriesSpecs.push({
+            key: execDs.key,
+            colIdx,
+            name: execDs.label,
+            color: execDs.color,
+            width: execDs.width,
+            dash: execDs.dash,
+            marker: execDs.marker,
+            radius: execDs.radius,
+            isAvg: false,
+            vals: exportMonths.map(m => (execDs.data[m] !== null && execDs.data[m] !== undefined && Number.isFinite(execDs.data[m])) ? Math.round(execDs.data[m]) : null)
+          });
+        }
+      }
+
+      // Apply zoom X/Y window if currently zoomed
+      const zb = state.zoomBox;
+      let chartStartIdx = 0;
+      let chartEndIdx = exportMonths.length - 1;
+      let zoomY = null;
+      if (zb) {
+        chartStartIdx = Math.max(0, Math.min(exportMonths.length - 1, Math.floor(zb.xMinPos)));
+        chartEndIdx = Math.max(chartStartIdx, Math.min(exportMonths.length - 1, Math.ceil(zb.xMaxPos)));
+        if (chartEndIdx === chartStartIdx && exportMonths.length > 1) {
+          if (chartEndIdx < exportMonths.length - 1) chartEndIdx++;
+          else chartStartIdx--;
+        }
+        zoomY = { min: Math.max(0, zb.yMinVal), max: Math.max(zb.yMinVal + 1000000, zb.yMaxVal) };
+      }
+      const chartStartRow = DATA_START_ROW + chartStartIdx;
+      const chartEndRow = DATA_START_ROW + chartEndIdx;
+      const chartMonths = exportMonths.slice(chartStartIdx, chartEndIdx + 1).map(m => (m + 1) + '월');
+      for (let i = 0; i < barSeriesSpecs.length; i++) {
+        barSeriesSpecs[i].chartVals = barSeriesSpecs[i].vals.slice(chartStartIdx, chartEndIdx + 1);
+      }
+      for (let i = 0; i < lineSeriesSpecs.length; i++) {
+        lineSeriesSpecs[i].chartVals = lineSeriesSpecs[i].vals.slice(chartStartIdx, chartEndIdx + 1);
+      }
+
+      const yearTxt = model.year === 'all' ? '전체 기간' : (model.year === 'unassigned' ? '미지정 연도' : (model.year + '년'));
+      const custName = model.lgesSystemName || DEFAULT_LGES_NAME;
+      const modeName = model.isCum ? '연간 누적' : '월별 집행';
+      const chartTitle = `${yearTxt} ${model.isCum ? '연간 누적' : '월별'} PO 집행비 (${custName})`;
+      const compTxt = state.compYears.size ? Array.from(state.compYears).sort((a, b) => b - a).map(y => y + '년').join(', ') : (model.prevYY || '없음');
+      const zoomTxt = zb ? `${exportMonths[chartStartIdx] + 1}월~${exportMonths[chartEndIdx] + 1}월 / ${formatAmount(zoomY.min, state.unit, true)}~${formatAmount(zoomY.max, state.unit, true)}` : '전체(확대 없음)';
+      const chartSubtitle = `모드: ${modeName} | 단위: ${getUnitDisplayName(state.unit)} | 구분: ${model.facetSummary || '전체'} | 경과월: 1~${cutoff + 1}월 | 라벨: ${getLabelPosDisplayName(state.labelPos)}${zb ? ' | 확대 적용' : ''}`;
+
+      // 1) Build Sheet 2 ('연동 데이터') AOA + style map
+      const dataRows = [];
+      const dataCellStyles = [];
+      dataRows.push([`${chartTitle} — 실시간 연동 데이터`]);
+      dataRows.push([`※ 노란색(입력) 셀을 수정하면 파란색(수식) 셀과 '${CHART_SHEET}' 시트의 그래프·평균선·KPI가 즉시 자동 갱신됩니다.`]);
+      dataRows.push([]);
+      dataRows.push(cols.map(c => c.header));
+      dataCellStyles.push({ addr: 'A1', style: 1 }, { addr: 'A2', style: 2 });
+      for (let ci = 0; ci < cols.length; ci++) dataCellStyles.push({ addr: excelColName(ci) + HEADER_ROW, style: 3 });
+
+      for (let rIdx = 0; rIdx < exportMonths.length; rIdx++) {
+        const mIdx = exportMonths[rIdx];
+        const xlRow = DATA_START_ROW + rIdx;
+        const isElapsed = mIdx <= cutoff;
+        const stepK = rIdx + 1;
+        const rowArr = [];
+        for (let ci = 0; ci < cols.length; ci++) {
+          const col = cols[ci];
+          const addr = excelColName(ci) + xlRow;
+          if (col.kind === 'month') {
+            rowArr.push((mIdx + 1) + '월');
+            dataCellStyles.push({ addr, style: 4 });
+          } else if (col.kind === 'input') {
+            const rawV = col.rawArr ? col.rawArr[mIdx] : null;
+            const hasVal = isElapsed && rawV !== null && rawV !== undefined && Number.isFinite(rawV) && (!col.isFacility || rawV > 0);
+            // Use true null (blank cell) instead of '' so Excel plots a true gap (dispBlanksAs="gap") instead of dropping to 0!
+            rowArr.push(hasVal ? Math.round(rawV) : null);
+            dataCellStyles.push({ addr, style: 5 });
+          } else if (col.kind === 'facSumFormula') {
+            const sCol = excelColName(col.facStartCol);
+            const eCol = excelColName(col.facEndCol);
+            const rawV = col.rawArr ? col.rawArr[mIdx] : null;
+            const hasVal = isElapsed && rawV !== null && rawV !== undefined && Number.isFinite(rawV);
+            if (isElapsed) {
+              const f = `IF(COUNT(${sCol}${xlRow}:${eCol}${xlRow})>0,SUM(${sCol}${xlRow}:${eCol}${xlRow}),"")`;
+              rowArr.push(hasVal ? { t: 'n', f, v: Math.round(rawV) } : { t: 's', f, v: '' });
+            } else {
+              rowArr.push(null);
+            }
+            dataCellStyles.push({ addr, style: 6 });
+          } else if (col.kind === 'cumFormula') {
+            const sCol = excelColName(col.srcColIdx);
+            const rawV = col.rawArr ? col.rawArr[mIdx] : null;
+            const hasVal = isElapsed && rawV !== null && rawV !== undefined && Number.isFinite(rawV);
+            if (isElapsed) {
+              // Return NA() when month has no value so Excel line chart skips the gap instead of plotting 0!
+              const f = `IF(ISNUMBER(${sCol}${xlRow}),SUM($${sCol}$${DATA_START_ROW}:${sCol}${xlRow}),NA())`;
+              rowArr.push(hasVal ? { t: 'n', f, v: Math.round(rawV) } : { t: 'e', f, v: 0x2A });
+            } else {
+              rowArr.push(null);
+            }
+            dataCellStyles.push({ addr, style: 6 });
+          } else if (col.kind === 'avgFormula') {
+            const sCol = excelColName(col.srcColIdx);
+            const rawV = col.rawArr ? col.rawArr[mIdx] : null;
+            const hasVal = isElapsed && rawV !== null && rawV !== undefined && Number.isFinite(rawV);
+            if (isElapsed) {
+              const f = `IF(COUNT($${sCol}$${elapsedStartRow}:$${sCol}$${elapsedEndRow})>0,ROUND(SUM($${sCol}$${elapsedStartRow}:$${sCol}$${elapsedEndRow})/${elapsedCount},0),NA())`;
+              rowArr.push(hasVal ? { t: 'n', f, v: Math.round(rawV) } : { t: 'e', f, v: 0x2A });
+            } else {
+              rowArr.push(null);
+            }
+            dataCellStyles.push({ addr, style: 14 });
+          } else if (col.kind === 'cumAvgFormula') {
+            const sCol = excelColName(col.srcColIdx);
+            const rawV = col.rawArr ? col.rawArr[mIdx] : null;
+            const hasVal = isElapsed && rawV !== null && rawV !== undefined && Number.isFinite(rawV);
+            if (isElapsed) {
+              const f = `IF(COUNT($${sCol}$${elapsedStartRow}:$${sCol}$${elapsedEndRow})>0,ROUND((SUM($${sCol}$${elapsedStartRow}:$${sCol}$${elapsedEndRow})/${elapsedCount})*${stepK},0),NA())`;
+              rowArr.push(hasVal ? { t: 'n', f, v: Math.round(rawV) } : { t: 'e', f, v: 0x2A });
+            } else {
+              rowArr.push(null);
+            }
+            dataCellStyles.push({ addr, style: 14 });
+          }
+        }
+        dataRows.push(rowArr);
+      }
+
+      // Footer Row: 합계 (SUM_ROW) & 경과월 평균 (AVG_ROW)
+      const sumRowArr = ['합계'];
+      const avgRowArr = [`경과월 평균 (1~${cutoff + 1}월)`];
+      dataCellStyles.push({ addr: 'A' + SUM_ROW, style: 13 }, { addr: 'A' + AVG_ROW, style: 13 });
+      for (let ci = 1; ci < cols.length; ci++) {
+        const col = cols[ci];
+        const colLtr = excelColName(ci);
+        const sAddr = colLtr + SUM_ROW;
+        const aAddr = colLtr + AVG_ROW;
+        dataCellStyles.push({ addr: sAddr, style: 7 }, { addr: aAddr, style: 7 });
+        if (col.kind === 'input' || col.kind === 'facSumFormula') {
+          let sumVal = 0;
+          for (let i = 0; i < elapsedPos.length; i++) {
+            const v = col.rawArr ? col.rawArr[exportMonths[elapsedPos[i]]] : null;
+            if (v !== null && v !== undefined && Number.isFinite(v)) sumVal += v;
+          }
+          sumRowArr.push({ t: 'n', f: `SUM(${colLtr}${DATA_START_ROW}:${colLtr}${DATA_END_ROW})`, v: Math.round(sumVal) });
+          avgRowArr.push({ t: 'n', f: `IF(COUNT(${colLtr}${elapsedStartRow}:${colLtr}${elapsedEndRow})>0,ROUND(SUM(${colLtr}${elapsedStartRow}:${colLtr}${elapsedEndRow})/${elapsedCount},0),0)`, v: Math.round(sumVal / elapsedCount) });
+        } else if (col.kind === 'cumFormula') {
+          const srcColLtr = excelColName(col.srcColIdx);
+          let maxV = 0;
+          for (let i = 0; i < exportMonths.length; i++) {
+            const v = col.rawArr ? col.rawArr[exportMonths[i]] : null;
+            if (v !== null && v !== undefined && Number.isFinite(v) && v > maxV) maxV = v;
+          }
+          // Reference source monthly column so NA() in cumFormula gap cells never propagates into footer sum/avg!
+          sumRowArr.push({ t: 'n', f: `SUM(${srcColLtr}${DATA_START_ROW}:${srcColLtr}${DATA_END_ROW})`, v: Math.round(maxV) });
+          avgRowArr.push({ t: 'n', f: `ROUND(${colLtr}${SUM_ROW}/${elapsedCount},0)`, v: Math.round(maxV / elapsedCount) });
+        } else {
+          const srcColLtr = excelColName(col.srcColIdx);
+          const lastAvg = col.rawArr ? col.rawArr[exportMonths[elapsedPos[elapsedPos.length - 1] || 0]] : 0;
+          sumRowArr.push({ t: 'n', f: `IF(COUNT(${srcColLtr}${elapsedStartRow}:${srcColLtr}${elapsedEndRow})>0,ROUND(SUM(${srcColLtr}${elapsedStartRow}:${srcColLtr}${elapsedEndRow})/${elapsedCount},0),0)`, v: Math.round(lastAvg || 0) });
+          avgRowArr.push({ t: 'n', f: `IF(COUNT(${srcColLtr}${elapsedStartRow}:${srcColLtr}${elapsedEndRow})>0,ROUND(SUM(${srcColLtr}${elapsedStartRow}:${srcColLtr}${elapsedEndRow})/${elapsedCount},0),0)`, v: Math.round(lastAvg || 0) });
+        }
+      }
+      dataRows.push(sumRowArr, avgRowArr, []);
+
+      // Settings Snapshot Table on '연동 데이터'
+      const settingsHeaderRow = dataRows.length + 1;
+      dataRows.push(['현재 차트 설정 항목', '내보내기 시점 설정값']);
+      dataCellStyles.push({ addr: 'A' + settingsHeaderRow, style: 3 }, { addr: 'B' + settingsHeaderRow, style: 3 });
+      const visibleLegendDesc = lineSeriesSpecs.map(s => `${s.name} (#${parseCssColorToOoxml(s.color).hex})`).join(', ');
+      const reconDesc = model.reconciliation && model.reconciliation.checked
+        ? (model.reconciliation.allMatched ? '정산·GitHub CSV 월/분기/연간 일치' : `불일치 월: ${(model.reconciliation.anyMismatchMonths || []).map(m => (m + 1) + '월').join(', ')}`)
+        : '해당 없음';
+      const settingsEntries = [
+        ['표시 연도', yearTxt],
+        ['고객사', custName],
+        ['차트 모드', modeName],
+        ['금액 단위', getUnitDisplayName(state.unit)],
+        ['구분 작업 필터', model.facetSummary || '전체'],
+        ['표시 월 범위', exportMonths.map(m => (m + 1) + '월').join(', ')],
+        ['비교 연도', compTxt],
+        ['화면 표시 계열 및 색상', visibleLegendDesc || '없음'],
+        ['수치 라벨 위치', getLabelPosDisplayName(state.labelPos)],
+        ['좌우 반전', state.reversed ? 'ON (역순)' : 'OFF (정순)'],
+        ['범례 표시', state.legendCollapsed ? '접힘' : '펼침 (우측)'],
+        ['영역 확대 범위', zoomTxt],
+        ['정산·GitHub CSV 대조', reconDesc],
+        ['내보내기 일시', new Date().toLocaleString('ko-KR')]
+      ];
+      const dataMerges = [
+        { s: { r: 0, c: 0 }, e: { r: 0, c: Math.max(4, cols.length - 1) } },
+        { s: { r: 1, c: 0 }, e: { r: 1, c: Math.max(4, cols.length - 1) } }
+      ];
+      for (let si = 0; si < settingsEntries.length; si++) {
+        const rNum = dataRows.length + 1;
+        dataRows.push([settingsEntries[si][0], settingsEntries[si][1]]);
+        dataCellStyles.push({ addr: 'A' + rNum, style: 11 }, { addr: 'B' + rNum, style: 12 });
+        if (cols.length > 2) dataMerges.push({ s: { r: rNum - 1, c: 1 }, e: { r: rNum - 1, c: Math.max(3, cols.length - 1) } });
+      }
+      if (cols.length > 2) dataMerges.push({ s: { r: settingsHeaderRow - 1, c: 1 }, e: { r: settingsHeaderRow - 1, c: Math.max(3, cols.length - 1) } });
+
+      const wsData = window.XLSX.utils.aoa_to_sheet(dataRows);
+      wsData['!cols'] = cols.map((c, idx) => ({ wch: idx === 0 ? 24 : (c.width || 18) }));
+      wsData['!merges'] = dataMerges;
+      wsData['!rows'] = [{ hpt: 26 }, { hpt: 19 }, { hpt: 8 }, { hpt: 24 }];
+
+      // 2) Build Sheet 1 ('연동 차트') with live formula-linked KPI cards + native chart anchor
+      const execMonthlyColIdx = baseFormulaOrInputColByKey.get('execB');
+      const execColLtr = excelColName(execMonthlyColIdx !== undefined ? execMonthlyColIdx : 1);
+      const dsRef = excelSheetRef(DATA_SHEET);
+      const latestVal = (model.latestMonthIdx >= 0 && model.chartMonthly.execB[model.latestMonthIdx] != null)
+        ? Math.round(model.chartMonthly.execB[model.latestMonthIdx])
+        : 0;
+      const chartSheetRows = [
+        [chartTitle],
+        [`${chartSubtitle}  |  '${DATA_SHEET}' 시트의 노란색 입력값을 수정하면 차트·평균선·KPI가 자동 갱신됩니다.`],
+        [],
+        [
+          `${model.yy} 연간 누적 (1~${cutoff + 1}월)`, '', '', '',
+          `월 평균 (1~${cutoff + 1}월 · ${elapsedCount}개월)`, '', '', '',
+          `최근 실적 (${model.latestMonthIdx >= 0 ? (model.latestMonthIdx + 1) + '월' : '-'})`, '', '',
+          '정산대기 (미확정)', '', ''
+        ],
+        [
+          { t: 'n', f: `${dsRef}!${execColLtr}${SUM_ROW}`, v: Math.round(model.confirmedSum || 0) }, '', '', '',
+          { t: 'n', f: `${dsRef}!${execColLtr}${AVG_ROW}`, v: Math.round((model.confirmedSum || 0) / elapsedCount) }, '', '', '',
+          { t: 'n', f: `IFERROR(LOOKUP(2,1/(${dsRef}!${execColLtr}${DATA_START_ROW}:${execColLtr}${DATA_END_ROW}<>""),${dsRef}!${execColLtr}${DATA_START_ROW}:${execColLtr}${DATA_END_ROW}),0)`, v: latestVal }, '', '',
+          `${model.live ? model.live.pendingCount : 0}건 / ${formatAmount(model.live ? model.live.pendingAmount : 0, state.unit, true)}`, '', ''
+        ]
+      ];
+      const wsChart = window.XLSX.utils.aoa_to_sheet(chartSheetRows);
+      wsChart['!cols'] = new Array(15).fill(0).map(() => ({ wch: 11.5 }));
+      wsChart['!rows'] = [{ hpt: 28 }, { hpt: 19 }, { hpt: 8 }, { hpt: 20 }, { hpt: 26 }];
+      wsChart['!merges'] = [
+        { s: { r: 0, c: 0 }, e: { r: 0, c: 13 } },
+        { s: { r: 1, c: 0 }, e: { r: 1, c: 13 } },
+        { s: { r: 3, c: 0 }, e: { r: 3, c: 3 } },
+        { s: { r: 4, c: 0 }, e: { r: 4, c: 3 } },
+        { s: { r: 3, c: 4 }, e: { r: 3, c: 7 } },
+        { s: { r: 4, c: 4 }, e: { r: 4, c: 7 } },
+        { s: { r: 3, c: 8 }, e: { r: 3, c: 10 } },
+        { s: { r: 4, c: 8 }, e: { r: 4, c: 10 } },
+        { s: { r: 3, c: 11 }, e: { r: 3, c: 13 } },
+        { s: { r: 4, c: 11 }, e: { r: 4, c: 13 } }
+      ];
+
+      // 3) Build Sheet 3 ('화면 원본' PNG reference OR '월별 테이블')
+      let pngInfo = null;
+      let wsThird = null;
+      if (tableOnly) {
+        const tblRows = buildExportMatrix(model, true);
+        wsThird = window.XLSX.utils.aoa_to_sheet(tblRows);
+        wsThird['!cols'] = tblRows[0].map((_, idx) => ({ wch: idx === 0 ? 28 : 14 }));
+      } else {
+        pngInfo = captureWhiteBackedChartPngInfo();
+        const snapRows = [
+          [`${chartTitle} — 브라우저 화면 원본 (참고용)`],
+          [pngInfo ? `내보내기 시점의 브라우저 캔버스 렌더링 원본입니다. 실시간 수식 연동 차트는 '${CHART_SHEET}' 시트를 사용하세요.` : `세로표 모드에서 내보내어 PNG 스냅샷이 생략되었습니다. 실시간 연동 차트는 '${CHART_SHEET}' 시트에서 확인하세요.`]
+        ];
+        wsThird = window.XLSX.utils.aoa_to_sheet(snapRows);
+        wsThird['!cols'] = new Array(12).fill(0).map(() => ({ wch: 12 }));
+        wsThird['!merges'] = [
+          { s: { r: 0, c: 0 }, e: { r: 0, c: 11 } },
+          { s: { r: 1, c: 0 }, e: { r: 1, c: 11 } }
+        ];
+      }
+
+      const wb = window.XLSX.utils.book_new();
+      window.XLSX.utils.book_append_sheet(wb, wsChart, CHART_SHEET);
+      window.XLSX.utils.book_append_sheet(wb, wsData, DATA_SHEET);
+      window.XLSX.utils.book_append_sheet(wb, wsThird, THIRD_SHEET);
+      const baseBytes = new Uint8Array(window.XLSX.write(wb, { bookType: 'xlsx', type: 'array', compression: true }));
+
+      // 4) Patch OOXML ZIP via XLSX.CFB to inject native live-linked chart1.xml + styles + PNG snapshot!
+      const pkg = window.XLSX.CFB.read(baseBytes, { type: 'array' });
+      const hasPng = !tableOnly && !!pngInfo;
+
+      // 4-a) [Content_Types].xml
+      let contentTypes = cfbReadText(pkg, '[Content_Types].xml');
+      let ctAdd = '';
+      if (hasPng && contentTypes.indexOf('Extension="png"') < 0) {
+        ctAdd += '<Default Extension="png" ContentType="image/png"/>';
+      }
+      ctAdd += '<Override PartName="/xl/drawings/drawing1.xml" ContentType="application/vnd.openxmlformats-officedocument.drawing+xml"/>';
+      ctAdd += '<Override PartName="/xl/charts/chart1.xml" ContentType="application/vnd.openxmlformats-officedocument.drawingml.chart+xml"/>';
+      if (hasPng) {
+        ctAdd += '<Override PartName="/xl/drawings/drawing2.xml" ContentType="application/vnd.openxmlformats-officedocument.drawing+xml"/>';
+      }
+      contentTypes = xmlInsertBefore(contentTypes, '</Types>', ctAdd);
+      cfbWriteEntry(pkg, '[Content_Types].xml', contentTypes);
+
+      // 4-b) xl/styles.xml
+      cfbWriteEntry(pkg, 'xl/styles.xml', buildLinkedSpendStylesXml());
+
+      // 4-c) xl/workbook.xml (activeTab="0" -> 연동 차트, fullCalcOnLoad="1" -> auto-recalc on open/edit)
+      let wbXml = cfbReadText(pkg, 'xl/workbook.xml');
+      if (wbXml.indexOf('<calcPr') < 0) {
+        wbXml = xmlInsertBefore(wbXml, '</workbook>', '<calcPr calcId="191029" calcMode="auto" fullCalcOnLoad="1" forceFullCalc="1"/>');
+      } else {
+        wbXml = wbXml.replace(/<calcPr\b[^>]*\/>/, '<calcPr calcId="191029" calcMode="auto" fullCalcOnLoad="1" forceFullCalc="1"/>');
+      }
+      if (wbXml.indexOf('<bookViews>') < 0) {
+        wbXml = wbXml.replace('<sheets>', '<bookViews><workbookView activeTab="0"/></bookViews><sheets>');
+      } else if (/<workbookView\b[^>]*activeTab="\d+"/.test(wbXml)) {
+        wbXml = wbXml.replace(/(<workbookView\b[^>]*?)activeTab="\d+"/, '$1activeTab="0"');
+      } else {
+        wbXml = wbXml.replace('<workbookView', '<workbookView activeTab="0"');
+      }
+      cfbWriteEntry(pkg, 'xl/workbook.xml', wbXml);
+
+      // 4-d) Style sheet1.xml ('연동 차트') + attach drawing1.xml
+      let s1Xml = cfbReadText(pkg, 'xl/worksheets/sheet1.xml');
+      if (s1Xml.indexOf('xmlns:r=') < 0) {
+        s1Xml = s1Xml.replace('<worksheet ', '<worksheet xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" ');
+      }
+      const s1Styles = [
+        ['A1', 1], ['A2', 2],
+        ['A4', 8], ['E4', 8], ['I4', 8], ['L4', 8],
+        ['A5', 9], ['E5', 15], ['I5', 15], ['L5', 10]
+      ];
+      for (let i = 0; i < s1Styles.length; i++) s1Xml = xmlSetCellStyle(s1Xml, s1Styles[i][0], s1Styles[i][1]);
+      s1Xml = xmlInsertBeforeWorksheetEnd(s1Xml, '<drawing r:id="rId1"/>');
+      cfbWriteEntry(pkg, 'xl/worksheets/sheet1.xml', s1Xml);
+      cfbWriteEntry(pkg, 'xl/worksheets/_rels/sheet1.xml.rels',
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing" Target="../drawings/drawing1.xml"/></Relationships>');
+
+      // 4-e) Style sheet2.xml ('연동 데이터')
+      let s2Xml = cfbReadText(pkg, 'xl/worksheets/sheet2.xml');
+      for (let i = 0; i < dataCellStyles.length; i++) {
+        s2Xml = xmlSetCellStyle(s2Xml, dataCellStyles[i].addr, dataCellStyles[i].style);
+      }
+      cfbWriteEntry(pkg, 'xl/worksheets/sheet2.xml', s2Xml);
+
+      // 4-f) Style sheet3.xml ('화면 원본' or '월별 테이블') + attach drawing2.xml if PNG
+      let s3Xml = cfbReadText(pkg, 'xl/worksheets/sheet3.xml');
+      if (hasPng) {
+        if (s3Xml.indexOf('xmlns:r=') < 0) {
+          s3Xml = s3Xml.replace('<worksheet ', '<worksheet xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" ');
+        }
+        s3Xml = xmlSetCellStyle(s3Xml, 'A1', 1);
+        s3Xml = xmlSetCellStyle(s3Xml, 'A2', 2);
+        s3Xml = xmlInsertBeforeWorksheetEnd(s3Xml, '<drawing r:id="rId1"/>');
+        cfbWriteEntry(pkg, 'xl/worksheets/_rels/sheet3.xml.rels',
+          '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing" Target="../drawings/drawing2.xml"/></Relationships>');
+        cfbWriteEntry(pkg, 'xl/drawings/drawing2.xml', buildPngSnapshotDrawingXml(pngInfo));
+        cfbWriteEntry(pkg, 'xl/drawings/_rels/drawing2.xml.rels',
+          '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/image1.png"/></Relationships>');
+        cfbWriteEntry(pkg, 'xl/media/image1.png', pngInfo.bytes);
+      } else if (tableOnly) {
+        const tblHeaderLen = 14;
+        for (let ci = 0; ci < tblHeaderLen; ci++) s3Xml = xmlSetCellStyle(s3Xml, excelColName(ci) + '1', 3);
+      } else {
+        s3Xml = xmlSetCellStyle(s3Xml, 'A1', 1);
+        s3Xml = xmlSetCellStyle(s3Xml, 'A2', 2);
+      }
+      cfbWriteEntry(pkg, 'xl/worksheets/sheet3.xml', s3Xml);
+
+      // 4-g) Native OOXML Chart (drawing1.xml + chart1.xml)
+      const chartXml = buildLinkedChartXml({
+        dataSheetName: DATA_SHEET,
+        headerRow: HEADER_ROW,
+        chartStartRow,
+        chartEndRow,
+        chartMonths,
+        barSeries: barSeriesSpecs,
+        lineSeries: lineSeriesSpecs,
+        unit: state.unit,
+        labelPos: state.labelPos,
+        reversed: !!state.reversed,
+        legendCollapsed: !!state.legendCollapsed,
+        zoomY,
+        chartTitle,
+        chartSubtitle
+      });
+      cfbWriteEntry(pkg, 'xl/drawings/drawing1.xml', buildLinkedChartDrawingXml());
+      cfbWriteEntry(pkg, 'xl/drawings/_rels/drawing1.xml.rels',
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/chart" Target="../charts/chart1.xml"/></Relationships>');
+      cfbWriteEntry(pkg, 'xl/charts/chart1.xml', chartXml);
+
+      const finalBytes = new Uint8Array(window.XLSX.CFB.write(pkg, { type: 'array', fileType: 'zip', compression: true }));
+      return {
+        bytes: finalBytes,
+        sheets: [CHART_SHEET, DATA_SHEET, THIRD_SHEET],
+        meta: {
+          mode: state.chartMode,
+          unit: state.unit,
+          labelPos: state.labelPos,
+          reversed: !!state.reversed,
+          legendCollapsed: !!state.legendCollapsed,
+          isZoomed: !!zb,
+          barSeriesCount: barSeriesSpecs.length,
+          lineSeriesCount: lineSeriesSpecs.length,
+          hasPng,
+          chartStartRow,
+          chartEndRow,
+          elapsedCount,
+          sumRow: SUM_ROW,
+          avgRow: AVG_ROW
+        }
+      };
+    }
+
+    function buildLinkedExcelBuffer(tableOnly) {
+      const model = state.lastModel;
+      if (!model || model.dataGated) return null;
+      const res = buildLinkedSpendChartWorkbookBytes(model, !!tableOnly);
+      if (!res) return null;
+      const fileName = tableOnly
+        ? `${model.year}년_월별집행비_테이블.xlsx`
+        : `${model.year}년_월별집행비_차트.xlsx`;
+      return { ...res, fileName };
+    }
+
+    function downloadChartAsPng() {
+      const model = state.lastModel;
+      if (!model || model.dataGated) {
+        showStatusToast('저장할 차트 데이터가 없습니다.', 'warn', 2200);
+        return;
+      }
+      const dataUrl = captureWhiteBackedChartPng();
+      if (!dataUrl) {
+        showStatusToast('차트 이미지를 생성할 수 없습니다.', 'warn', 2200);
+        return;
+      }
+      const fileName = `${model.year}년_월별집행비_차트.png`;
+      const a = document.createElement('a');
+      a.href = dataUrl;
+      a.download = fileName;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      showStatusToast(`${fileName} 저장 완료`, 'success', 2200);
+    }
+
+    function buildExportMatrix(model, respectActiveMonths) {
+      const cutoff = typeof model.cutoffMonthIdx === 'number' ? model.cutoffMonthIdx : 11;
+      const mask = respectActiveMonths ? state.activeMonths : new Set([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+      const header = ['구분', ...MONTHS.map((_, i) => String(i + 1).padStart(2, '0') + '월'), '소계/평균'];
+      const sumOf = (arr) => {
+        let s = 0, c = 0;
+        for (let i = 0; i < 12; i++) {
+          if (!mask.has(i)) continue;
+          const v = arr[i];
+          if (v !== null && v !== undefined && Number.isFinite(v)) { s += v; c++; }
+        }
+        return c > 0 ? Math.round(s) : '';
+      };
+      const mkRow = (lbl, arr, subVal) => [
+        lbl,
+        ...arr.map((v, i) => (mask.has(i) && v !== null && v !== undefined && Number.isFinite(v)) ? Math.round(v) : ''),
+        subVal !== null && subVal !== undefined && Number.isFinite(subVal) ? Math.round(subVal) : ''
+      ];
+      const execAvg = computeMonthlyAvgMeta(model.chartMonthly.execB, mask, cutoff);
+      const prevAvg = computeMonthlyAvgMeta(model.chartMonthly.prevC, mask, cutoff);
+      const rows = [
+        header,
+        mkRow(`[${model.yy}] 월별 집행B`, model.chartMonthly.execB, sumOf(model.chartMonthly.execB)),
+        mkRow(`[${model.yy}] 집행B 평균 (1~${cutoff + 1}월)`, execAvg ? execAvg.seriesData : new Array(12).fill(null), execAvg ? execAvg.meanVal : '')
+      ];
+      if (model.targetMonthly.some(v => v !== null)) {
+        rows.push(mkRow(`[${model.yy}] 월별 목표A`, model.chartMonthly.targetA, sumOf(model.chartMonthly.targetA)));
+      }
+      rows.push(
+        mkRow(`[${model.prevYY || '전년'}] 월별 실적C`, model.chartMonthly.prevC, sumOf(model.chartMonthly.prevC)),
+        mkRow(`[${model.prevYY || '전년'}] 실적C 평균 (1~${cutoff + 1}월)`, prevAvg ? prevAvg.seriesData : new Array(12).fill(null), prevAvg ? prevAvg.meanVal : '')
+      );
+      return rows;
+    }
+
+    async function downloadChartAsExcel(tableOnly) {
+      const model = state.lastModel;
+      if (!model || model.dataGated) {
+        showStatusToast('내보낼 차트 데이터가 없습니다.', 'warn', 2200);
+        return;
+      }
+      const rows = buildExportMatrix(model, !!tableOnly);
+      const fileName = tableOnly
+        ? `${model.year}년_월별집행비_테이블.xlsx`
+        : `${model.year}년_월별집행비_차트.xlsx`;
+
+      try {
+        // Primary: Native OOXML Live-Linked Chart ('연동 차트' + '연동 데이터' + '화면 원본'/'월별 테이블')
+        const linkedPkg = buildLinkedSpendChartWorkbookBytes(model, !!tableOnly);
+        if (linkedPkg && linkedPkg.bytes && linkedPkg.bytes.length > 0) {
+          triggerBlobDownload(new Blob([linkedPkg.bytes], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }), fileName);
+          showStatusToast(`${fileName} 저장 완료 (실시간 연동 차트 포함)`, 'success', 2600);
+          return;
+        }
+        if (typeof window.ExcelJS !== 'undefined' && window.ExcelJS && window.ExcelJS.Workbook) {
+          const wb = new window.ExcelJS.Workbook();
+          wb.creator = '091 공정 관리';
+          wb.created = new Date();
+          if (!tableOnly) {
+            const wsChart = wb.addWorksheet('차트');
+            wsChart.getCell('A1').value = `${model.year}년 월별 PO 집행비 차트 (${model.lgesSystemName || DEFAULT_LGES_NAME})`;
+            wsChart.getCell('A1').font = { bold: true, size: 13 };
+            const pngUrl = captureWhiteBackedChartPng();
+            if (pngUrl) {
+              const imgId = wb.addImage({ base64: pngUrl, extension: 'png' });
+              wsChart.addImage(imgId, { tl: { col: 0, row: 2 }, ext: { width: 920, height: 380 } });
+            }
+          }
+          const wsData = wb.addWorksheet(tableOnly ? '월별 테이블' : '월별 데이터');
+          for (let r = 0; r < rows.length; r++) {
+            const xlRow = wsData.addRow(rows[r]);
+            if (r === 0) {
+              xlRow.font = { bold: true };
+            } else {
+              for (let c = 2; c <= rows[r].length; c++) {
+                const cell = xlRow.getCell(c);
+                if (typeof cell.value === 'number') cell.numFmt = '#,##0';
+              }
+            }
+          }
+          wsData.columns.forEach((col, ci) => { col.width = ci === 0 ? 28 : 14; });
+          const buf = await wb.xlsx.writeBuffer();
+          triggerBlobDownload(new Blob([buf], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }), fileName);
+          showStatusToast(`${fileName} 저장 완료`, 'success', 2400);
+          return;
+        }
+        if (typeof window.XLSX !== 'undefined' && window.XLSX && window.XLSX.utils) {
+          const wb = window.XLSX.utils.book_new();
+          const ws = window.XLSX.utils.aoa_to_sheet(rows);
+          window.XLSX.utils.book_append_sheet(wb, ws, tableOnly ? '월별 테이블' : '월별 데이터');
+          window.XLSX.writeFile(wb, fileName);
+          showStatusToast(`${fileName} 저장 완료`, 'success', 2400);
+          return;
+        }
+      } catch (err) {
+        console.warn('[CodexHomeSpendChart] Excel export fallback to CSV:', err);
+      }
+      // Graceful offline fallback when neither ExcelJS nor XLSX is loaded
+      const csvText = '\uFEFF' + rows.map(r => r.join(',')).join('\r\n');
+      const fallbackName = fileName.replace(/\.xlsx$/i, '.csv');
+      triggerBlobDownload(new Blob([csvText], { type: 'text/csv;charset=utf-8' }), fallbackName);
+      showStatusToast(`오프라인 Excel 대체: ${fallbackName} 저장`, 'info', 2600);
     }
 
     function parseUploadedCsvText(text, targetYear) {
@@ -157686,6 +159116,14 @@ window.openAddNewProjectModal = function(editProject) {
       const d = activeDrag;
       const dx = evt.clientX - d.startX;
       const dy = evt.clientY - d.startY;
+      if (d.mode === 'zoomSelect') {
+        const rect = d.canvas.getBoundingClientRect();
+        d.curX = evt.clientX - rect.left;
+        d.curY = evt.clientY - rect.top;
+        state.zoomPreview = { x1: d.origX, y1: d.origY, x2: d.curX, y2: d.curY };
+        if (state.lastModel && !state.lastModel.dataGated) renderSvgChart(state.lastModel);
+        return;
+      }
       if (d.mode === 'canvasAnn') {
         if (!d.moved && Math.hypot(dx, dy) >= 4) {
           d.moved = true;
@@ -157746,6 +159184,13 @@ window.openAddNewProjectModal = function(editProject) {
       window.removeEventListener('pointermove', onWindowPointerMove);
       window.removeEventListener('pointerup', onWindowPointerUp);
       window.removeEventListener('pointercancel', onWindowPointerUp);
+      if (d.mode === 'zoomSelect') {
+        suppressNextCanvasClick = true;
+        setTimeout(() => { suppressNextCanvasClick = false; }, 140);
+        if (d.canvas) d.canvas.style.cursor = 'default';
+        applyZoomFromPixels(d.origX, d.origY, d.curX, d.curY);
+        return;
+      }
       if (d.mode === 'canvasAnn') {
         const touchAverage = !d.moved && evt?.type === 'pointerup' && evt.pointerType === 'touch' && d.avgLine;
         if (d.moved || touchAverage) {
@@ -157765,6 +159210,30 @@ window.openAddNewProjectModal = function(editProject) {
       el.addEventListener('pointerdown', (evt) => {
         if (evt.button !== undefined && evt.button !== 0) return;
         if (evt.target && evt.target.dataset && evt.target.dataset.hscEl === 'canvas') {
+          if (state.zoomModeActive) {
+            evt.preventDefault();
+            touchStartX = null;
+            touchStartY = null;
+            const cRect = evt.target.getBoundingClientRect();
+            const px = evt.clientX - cRect.left;
+            const py = evt.clientY - cRect.top;
+            state.zoomPreview = { x1: px, y1: py, x2: px, y2: py };
+            activeDrag = {
+              mode: 'zoomSelect',
+              canvas: evt.target,
+              startX: evt.clientX,
+              startY: evt.clientY,
+              origX: px,
+              origY: py,
+              curX: px,
+              curY: py
+            };
+            evt.target.style.cursor = 'crosshair';
+            window.addEventListener('pointermove', onWindowPointerMove);
+            window.addEventListener('pointerup', onWindowPointerUp);
+            window.addEventListener('pointercancel', onWindowPointerUp);
+            return;
+          }
           const hitAnn = findHitAnnotation(evt, true);
           if (hitAnn) {
             evt.preventDefault();
@@ -157887,6 +159356,21 @@ window.openAddNewProjectModal = function(editProject) {
         const val = btn.dataset.val;
         if (act === 'toggleFacetDim' || act === 'toggleFacetItem') return; // handled cleanly in 'change' event
         if (act === 'openTargets') { openTargets(); return; }
+        if (act === 'toggleZoom') {
+          if (state.zoomBox || state.zoomModeActive) {
+            resetZoom(false);
+          } else {
+            state.zoomModeActive = true;
+            state.zoomPreview = null;
+            hideAvgToolbar();
+            hideTooltip(true);
+            renderNow(true);
+            const canvas = q('canvas');
+            if (canvas) canvas.style.cursor = 'crosshair';
+            showStatusToast('확대할 그래프 영역을 드래그하세요 (ESC 취소)', 'info', 2800);
+          }
+          return;
+        }
         if (act === 'toggleFullscreen') { setFullscreen(!state.fullscreen); }
         else if (act === 'toggleHeader') {
           state.headerCollapsed = !state.headerCollapsed;
@@ -157985,12 +159469,18 @@ window.openAddNewProjectModal = function(editProject) {
             renderNow(true);
           }
         }
-        else if (act === 'chartMode') { state.chartMode = val; hideAvgToolbar(); clearAllSelections(); renderNow(true); }
-        else if (act === 'mobileView') { state.mobileView = val; hideAvgToolbar(); clearAllSelections(); renderNow(true); }
-        else if (act === 'scope') { state.scope = val; hideAvgToolbar(); clearAllSelections(); renderNow(true); }
+        else if (act === 'chartMode') { state.chartMode = val; state.zoomBox = null; state.zoomModeActive = false; hideAvgToolbar(); clearAllSelections(); renderNow(true); }
+        else if (act === 'mobileView') { state.mobileView = val; state.zoomModeActive = false; hideAvgToolbar(); clearAllSelections(); renderNow(true); }
+        else if (act === 'scope') { state.scope = val; state.zoomBox = null; hideAvgToolbar(); clearAllSelections(); renderNow(true); }
         else if (act === 'unit') { state.unit = val; renderNow(true); }
         else if (act === 'calcMode') { state.calcMode = val; renderNow(true); }
-        else if (act === 'reverseX') { state.reversed = !state.reversed; renderNow(true); }
+        else if (act === 'labelPos') {
+          state.labelPos = val || 'off';
+          renderNow(true);
+          const lblMap = { off: '숨김', auto: '자동', top: '위', bottom: '아래', left: '왼쪽', right: '오른쪽' };
+          showStatusToast(`수치 라벨 위치: ${lblMap[state.labelPos] || state.labelPos}`, 'info', 1800);
+        }
+        else if (act === 'reverseX') { state.reversed = !state.reversed; state.zoomBox = null; renderNow(true); }
         else if (act === 'toggleTable') { state.tableOpen = !state.tableOpen; renderNow(true); }
         else if (act === 'toggleNormalTooltip') { state.showNormalTooltip = !state.showNormalTooltip; if (!state.showNormalTooltip) hideTooltip(false); renderNow(true); }
         else if (act === 'closeTooltip') { clearAllSelections(); renderNow(true); }
@@ -158030,9 +159520,16 @@ window.openAddNewProjectModal = function(editProject) {
           if (state.lastModel) renderHud(state.lastModel);
         } else if (act === 'mobileWinToggle') {
           state.mobileWindowMode = state.mobileWindowMode === '6m' ? '12m' : '6m';
+          state.zoomBox = null;
           renderNow(true);
         } else if (act === 'downloadCsv') {
           downloadCurrentCsv();
+        } else if (act === 'downloadChartExcel') {
+          downloadChartAsExcel(false);
+        } else if (act === 'downloadTableExcel') {
+          downloadChartAsExcel(true);
+        } else if (act === 'downloadChartPng') {
+          downloadChartAsPng();
         } else if (act === 'uploadCsv') {
           const inp = q('csvInput');
           if (inp) { inp.value = ''; inp.click(); }
@@ -158085,14 +159582,36 @@ window.openAddNewProjectModal = function(editProject) {
         } else if (t.dataset.hscEl === 'yearSelect') {
           const v = t.value;
           state.yearOverride = v === 'all' ? 'all' : Number(v);
+          state.zoomBox = null;
+          state.zoomModeActive = false;
           clearFacetFilters();
           state.facetMenuOpen = false;
           hideAvgToolbar();
           clearAllSelections();
           renderNow(true);
+        } else if (t.dataset.hscAct === 'tableSelectAll') {
+          state.activeMonths.clear();
+          if (t.checked) {
+            for (let i = 0; i < 12; i++) state.activeMonths.add(i);
+          } else {
+            state.activeMonths.add(0);
+          }
+          state.zoomBox = null;
+          renderNow(true);
+        } else if (t.dataset.hscAct === 'tableSelectElapsed') {
+          const cutoff = state.lastModel && typeof state.lastModel.cutoffMonthIdx === 'number' ? state.lastModel.cutoffMonthIdx : 11;
+          state.activeMonths.clear();
+          if (t.checked) {
+            for (let i = 0; i <= cutoff; i++) state.activeMonths.add(i);
+          } else {
+            for (let i = 0; i < 12; i++) state.activeMonths.add(i);
+          }
+          state.zoomBox = null;
+          renderNow(true);
         } else if (t.dataset.hscAct === 'monthCheck') {
           const idx = Number(t.dataset.val);
           if (t.checked) state.activeMonths.add(idx); else state.activeMonths.delete(idx);
+          state.zoomBox = null;
           renderNow(true);
         } else if (t.dataset.hscEl === 'csvInput' && t.files && t.files[0]) {
           const file = t.files[0];
@@ -158114,6 +159633,10 @@ window.openAddNewProjectModal = function(editProject) {
           }
           hideTooltip(false);
           hideAvgToolbar();
+          return;
+        }
+        if (state.zoomModeActive) {
+          if (canvas) canvas.style.cursor = 'crosshair';
           return;
         }
         const hitAnn = findHitAnnotation(evt, true);
@@ -158184,6 +159707,10 @@ window.openAddNewProjectModal = function(editProject) {
       el.addEventListener('dblclick', (evt) => {
         if (evt.target && evt.target.closest && evt.target.closest('[data-hsc-el="stage"]')) {
           if (evt.target.closest('[data-hsc-el="tooltip"], [data-hsc-el="calcBanner"]')) return;
+          if (state.zoomBox || state.zoomModeActive) {
+            resetZoom(false);
+            return;
+          }
           if (evt.target.dataset && evt.target.dataset.hscEl === 'canvas') {
             const hitAnn = findHitAnnotation(evt, true);
             if (hitAnn && state.annotationDragPos && state.annotationDragPos[hitAnn.id]) {
@@ -158202,6 +159729,12 @@ window.openAddNewProjectModal = function(editProject) {
       el.addEventListener('touchstart', (evt) => {
         if (!isMobileViewport() || !evt.touches || evt.touches.length !== 1) return;
         if (!evt.target.closest || !evt.target.closest('[data-hsc-el="svgWrap"]')) return;
+        if (state.zoomModeActive) {
+          evt.preventDefault();
+          touchStartX = null;
+          touchStartY = null;
+          return;
+        }
         const hitAnn = findHitAnnotation(evt.touches[0], true);
         if (hitAnn) {
           evt.preventDefault();
@@ -158334,6 +159867,8 @@ window.openAddNewProjectModal = function(editProject) {
         model.year, model.systemOpYear, model.effectiveScope, model.activeCustomer,
         model.customerGated ? 1 : 0, model.yearGated ? 1 : 0, model.dataGated ? 1 : 0,
         rcSig, state.fullscreen ? 1 : 0, state.legendCollapsed ? 1 : 0, state.headerCollapsed ? 1 : 0,
+        state.zoomModeActive ? 1 : 0, state.zoomBox ? `${state.zoomBox.xMinPos}:${state.zoomBox.xMaxPos}:${state.zoomBox.yMinVal}:${state.zoomBox.yMaxVal}` : 'nz',
+        state.labelPos,
         state.facetMenuOpen ? 1 : 0, state.facetFocusDim, state.facetSearch, facetSig,
         state.chartMode, state.unit, state.mobileView, state.mobileWindowMode, state.mobileWinStart,
         state.selectedMonthIdx, state.reversed ? 1 : 0, state.drawerOpen ? 1 : 0,
@@ -158528,8 +160063,28 @@ window.openAddNewProjectModal = function(editProject) {
           });
         }
       }
+      const zBtn = q('zoomBtn');
+      if (zBtn) {
+        if (zBtn.hidden) {
+          zBtn.style.cssText = 'display:none;';
+        } else {
+          const isSel = zBtn.classList.contains('is-selecting');
+          const isZ = zBtn.classList.contains('is-zoomed');
+          zBtn.style.cssText = `appearance:none;display:inline-flex;align-items:center;gap:2px;padding:1.5px 7px;border-radius:999px;border:1px solid ${isSel || isZ ? '#be123c' : '#f43f5e'};background:${isSel ? '#e11d48' : (isZ ? '#b91c1c' : 'rgba(255,255,255,0.94)')};color:${isSel || isZ ? '#ffffff' : '#be123c'};font-size:10px;font-weight:800;line-height:1.25;cursor:pointer;white-space:nowrap;`;
+        }
+      }
+      const toastEl = q('toast');
+      if (toastEl && !toastEl.classList.contains('visible')) toastEl.style.display = 'none';
       const tp = q('tablePanel');
-      if (tp) tp.style.cssText = tp.classList.contains('open') ? 'display:block;border-top:1px solid #cbd5e1;background:#ffffff;overflow-x:auto;max-height:190px;' : 'display:none;';
+      if (tp) {
+        tp.style.cssText = tp.classList.contains('open') ? 'display:block;border-top:1px solid #cbd5e1;background:#ffffff;overflow-x:auto;max-height:215px;' : 'display:none;';
+        if (tp.classList.contains('open')) {
+          s('.codex-hsc-table-bar', 'display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap;padding:4px 6px;background:#f1f5f9;border-bottom:1px solid #cbd5e1;font-size:10.5px;font-weight:700;color:#334155;');
+          s('.codex-hsc-table-bar-left, .codex-hsc-table-bar-right', 'display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap;');
+          s('.codex-hsc-table-chk', 'display:inline-flex;align-items:center;gap:3px;cursor:pointer;white-space:nowrap;');
+          s('.codex-hsc-table-btn', 'appearance:none;border:1px solid #cbd5e1;background:#ffffff;color:#1e293b;font-size:10px;font-weight:800;padding:2px 6px;border-radius:5px;cursor:pointer;white-space:nowrap;');
+        }
+      }
     }
 
     function renderNow(force) {
@@ -158822,6 +160377,12 @@ window.openAddNewProjectModal = function(editProject) {
         renderer: 'canvas2d',
         hidden: state.hidden,
         fullscreen: !!state.fullscreen,
+        zoomModeActive: !!state.zoomModeActive,
+        isZoomed: !!state.zoomBox,
+        zoomBox: state.zoomBox ? Object.assign({}, state.zoomBox) : null,
+        labelPos: state.labelPos,
+        pointLabelCount: renderedPointLabelsCount,
+        toastText: (q('toast') && q('toast').classList.contains('visible')) ? (q('toast').textContent || '').trim() : '',
         legendCollapsed: !!state.legendCollapsed,
         headerCollapsed: state.headerCollapsed,
         sideRailVisible: !!(sideEl && !state.legendCollapsed && sideEl.getBoundingClientRect().width > 0 && sideEl.getBoundingClientRect().height > 0),
@@ -158876,6 +160437,7 @@ window.openAddNewProjectModal = function(editProject) {
         dataGated: state.lastModel ? !!state.lastModel.dataGated : false,
         reconciliation: state.lastModel ? state.lastModel.reconciliation : null,
         chartMode: state.chartMode,
+        calcMode: state.calcMode,
         unit: state.unit,
         mobileView: state.mobileView,
         viewMode: state.mobileView,
@@ -158921,6 +160483,11 @@ window.openAddNewProjectModal = function(editProject) {
       window.addEventListener('operation-year:changed', () => markDirty('operation-year:changed'), { passive: true });
       document.addEventListener('visibilitychange', refreshChartCalendarPeriod, { passive: true });
       document.addEventListener('codex:mobile-idle-standby-exit', refreshChartCalendarPeriod, { passive: true });
+      if (!keyboardBound) {
+        keyboardBound = true;
+        document.addEventListener('keydown', onGlobalChartKeyDown);
+        document.addEventListener('keyup', onGlobalChartKeyUp);
+      }
 
       const bs = getBootState();
       if (Array.isArray(window.projectData) && window.projectData.length > 0 && isBootSettled(bs)) {
@@ -158942,6 +160509,8 @@ window.openAddNewProjectModal = function(editProject) {
       getRenderedAvgLines,
       getRenderedAnnotations,
       syncGitHubCsv: syncGitHubCsvFiles,
+      resetZoom,
+      buildLinkedExcelBuffer,
       getDiagnostics
     });
   } catch (err) {
