@@ -7118,7 +7118,7 @@
         }
         /* --- END: 이미지 압축 모달 CSS --- */
     </style>
-    <script id="app-state-data">window.__SAVED_APP_STATE__ = {"meetingStartTimestamp":1796073210598,"monthlyNavigatorConfig":{"enabled":true,"baseURL":"https://jonggunelee.github.io/wyggkr/","pastFilenameTemplate":"{YYYY}/{YYYY}_{MM}_회의록.pdf","futureFilenameTemplate":"{YYYY}/{YYYY}_{MM}_회의록.html","isNavCollapsed":true},"displayedYearInNav":2026,"drawnStrokes":[],"drawingSettings":{"tool":"pen","penColor":"#fa0000","penLineWidth":"5","highlighterColor":"#FFFFE0","highlighterLineWidth":"20","highlighterOpacity":"0.3"},"keepDrawingsVisibleOnDeactivate":true,"isDrawingFeatureActive":false,"isAnnotationPanelOpen":false,"isMemoModeActive":false,"panelUISettings":{"tool":"pen","penColor":"#fa0000","penLineWidth":"5","highlighterColor":"#FFFFE0","highlighterLineWidth":"20","highlighterOpacity":"0.3"},"editIconsMode":"off","isScreensaverPaused":true,"showFormatInspectorBar":false,"panelState":{"x":1151.0003662109375,"y":295.0011291503906,"width":360,"height":520}};</script>
+    <script id="app-state-data">window.__SAVED_APP_STATE__ = {"meetingStartTimestamp":1796073210598,"monthlyNavigatorConfig":{"enabled":true,"baseURL":"https://jonggunelee.github.io/wyggkr/","pastFilenameTemplate":"{YYYY}/{YYYY}_{MM}_회의록.pdf","futureFilenameTemplate":"{YYYY}/{YYYY}_{MM}_회의록.html","isNavCollapsed":false},"displayedYearInNav":2026,"drawnStrokes":[],"drawingSettings":{"tool":"pen","penColor":"#fa0000","penLineWidth":"5","highlighterColor":"#FFFFE0","highlighterLineWidth":"20","highlighterOpacity":"0.3"},"keepDrawingsVisibleOnDeactivate":true,"isDrawingFeatureActive":false,"isAnnotationPanelOpen":false,"isMemoModeActive":false,"panelUISettings":{"tool":"pen","penColor":"#fa0000","penLineWidth":"5","highlighterColor":"#FFFFE0","highlighterLineWidth":"20","highlighterOpacity":"0.3"},"editIconsMode":"off","isScreensaverPaused":true,"showFormatInspectorBar":false,"panelState":{"x":1151.0003662109375,"y":295.0011291503906,"width":360,"height":520}};</script>
 <style>
 /* --- START: 이미지 래퍼 내 텍스트 컨트롤 오염 방지 CSS 방어막 --- */
 .resizable-image-wrapper .item-controls {
@@ -7392,9 +7392,9 @@
 
         <h1 id="page-title" contenteditable="true" data-editable-type="page-title" role="textbox" aria-multiline="false" enterkeyhint="done" aria-label="회의 제목 편집" spellcheck="true" autocapitalize="sentences">2026년 12월 월간 회의 안건</h1>
 
-        <div id="monthlyNavigatorContainer" class="nav-collapsed" style="display: flex;">
-            <div id="monthlyNavigatorContent" aria-hidden="true"></div>
-            <button id="navToggleBtn" type="button" title="월 표시 네비게이션 펼치기" aria-expanded="false" aria-label="월 표시 네비게이션 펼치기">▼ 펼치기</button>
+        <div id="monthlyNavigatorContainer" class="" style="display: flex;">
+            <div id="monthlyNavigatorContent" aria-hidden="false"></div>
+            <button id="navToggleBtn" type="button" title="월 표시 네비게이션 접기" aria-expanded="true" aria-label="월 표시 네비게이션 접기">▲ 접기</button>
         </div>
 
         <div class="container" id="content" contenteditable="true" role="textbox" aria-multiline="true" enterkeyhint="enter" aria-label="회의 내용 편집" spellcheck="true" autocapitalize="sentences" style="">
@@ -7467,7 +7467,7 @@
                             
                             
                             
-                       </div><br></span>
+                       </div>-a</span>
                 </div>
 
             </div>
@@ -7799,7 +7799,7 @@
         <div id="flowChipToolbar" class="review-mode" aria-hidden="true">
             <div class="flow-chip-toolbar-row">
                 <span id="flowChipToolbarHandle" title="드래그해서 이동">개별 칩 도구</span>
-                <span id="flowChipToolbarSelected" title="선택된 칩"></span>
+                <span id="flowChipToolbarSelected" title="-a"></span>
                 <button type="button" id="flowChipReviewModeBtn" class="flow-chip-mode-btn active">검토</button>
                 <button type="button" id="flowChipEditModeBtn" class="flow-chip-mode-btn">편집</button>
                 <button type="button" id="flowChipMultiModeBtn" class="flow-chip-mode-btn">다중 선택</button>
@@ -7842,8 +7842,8 @@
                     <!-- START: 확대 편집창 실시간 서식 확인 및 일괄 통일 바 -->
                     <div id="focusedEditorFormatBar" class="unified-format-bar" aria-label="실시간 서식 확인 및 부분·일괄 수정 도구">
                     <button type="button" id="feFormatStatusBadge" class="fe-format-status-pill" title="클릭하여 기존 서식 상세 확인 및 통일 기준 흡수" aria-label="클릭하여 기존 서식 상세 확인 및 통일 기준 흡수">
-                        <span class="fe-format-color-dot" id="feFormatColorDot" style="background: rgb(51, 51, 51);"></span>
-                        <span id="feFormatStatusText">✓ 맑은 고딕 · 16px</span>
+                        <span class="fe-format-color-dot" id="feFormatColorDot" style="background: rgb(216, 67, 21);"></span>
+                        <span id="feFormatStatusText">✓ 맑은 고딕 · 15px</span>
                     </button>
                     <button type="button" id="feScopeModeBadge" class="uf-scope-badge" title="클릭 시 현재 영역 전체 선택/해제 전환 (드래그 선택 시 부분 수정, 미선택 시 영역 일괄 수정)" aria-label="클릭 시 현재 영역 전체 선택/해제 전환 (드래그 선택 시 부분 수정, 미선택 시 영역 일괄 수정)">일괄(영역)</button>
                     <select id="feFontFamilySelect" class="fe-fmt-select" title="글꼴 부분 또는 일괄 변경" aria-label="글꼴 선택">
@@ -8003,8 +8003,8 @@
         <!-- START: 일반 화면 실시간 기존 서식 확인 및 부분·일괄 수정 바 -->
         <div id="generalFormatInspectorBar" class="unified-format-bar" role="toolbar" aria-label="일반 화면 기존 서식 확인 및 부분·일괄 수정 바" style="display: none;">
             <button type="button" id="genFormatStatusBadge" class="fe-format-status-pill" title="클릭하여 기존 서식 상세 확인 및 통일 기준 흡수" aria-label="클릭하여 기존 서식 상세 확인 및 통일 기준 흡수">
-                <span class="fe-format-color-dot" id="genFormatColorDot" style="background: rgb(51, 51, 51);"></span>
-                <span id="genFormatStatusText">✓ 맑은 고딕 · 16px</span>
+                <span class="fe-format-color-dot" id="genFormatColorDot" style="background: rgb(216, 67, 21);"></span>
+                <span id="genFormatStatusText">✓ 맑은 고딕 · 15px</span>
             </button>
             <button type="button" id="genScopeModeBadge" class="uf-scope-badge" title="클릭 시 현재 영역 전체 선택/해제 전환 (드래그 선택 시 부분 수정, 미선택 시 영역 일괄 수정)" aria-label="클릭 시 현재 영역 전체 선택/해제 전환 (드래그 선택 시 부분 수정, 미선택 시 영역 일괄 수정)">일괄(영역)</button>
             <select id="genFontFamilySelect" class="fe-fmt-select" title="글꼴 부분 또는 일괄 변경" aria-label="일반 화면 글꼴 선택">
@@ -8255,7 +8255,7 @@
                 </span>
             </button>
             <div class="toolbar-divider"></div>
-            <span id="floatFormatBadge" class="toolbar-format-badge" title="현재: 맑은 고딕 / 16px / #333333 (클릭 시 기존 서식 상세 확인)">맑은 고딕</span>
+            <span id="floatFormatBadge" class="toolbar-format-badge" title="현재: 맑은 고딕 / 15px / #d84315 (클릭 시 기존 서식 상세 확인)">맑은 고딕</span>
             <select id="floatFontFamily" class="toolbar-font-select" title="선택 영역 글꼴 변경" aria-label="글꼴 변경">
                 <option value="'맑은 고딕', 'Malgun Gothic', sans-serif">맑은 고딕</option>
                 <option value="-apple-system, BlinkMacSystemFont, 'Apple SD Gothic Neo', 'Noto Sans KR', '맑은 고딕', sans-serif">시스템 고딕</option>
@@ -8381,7 +8381,7 @@
                     <div class="panel-section-title">텍스트 스타일</div>
                     <div class="format-controls">
                         <button id="formatPainterBtn" title="서식 복사" type="button" aria-label="서식 복사">🖌️</button>
-                        <button id="applyBoldBtn" title="굵게" type="button" aria-label="굵게" class=""><b>B</b></button>
+                        <button id="applyBoldBtn" title="굵게" type="button" aria-label="굵게" class="active"><b>B</b></button>
                         <button id="applyItalicBtn" title="기울임꼴" type="button" aria-label="기울임꼴"><i>I</i></button>
                         <button id="applyUnderlineBtn" title="밑줄" type="button" aria-label="밑줄" class=""><u>U</u></button>
                         <button id="applyStrikethroughBtn" title="취소선" style="text-decoration: line-through;" type="button" aria-label="취소선">S</button>
@@ -8402,7 +8402,7 @@
                         <button id="alignLeftBtn" title="왼쪽 정렬" class="active" type="button" aria-label="왼쪽 정렬">⇇</button>
                         <button id="alignCenterBtn" title="가운데 정렬" type="button" aria-label="가운데 정렬" class="">⇹</button>
                         <button id="alignRightBtn" title="오른쪽 정렬" type="button" aria-label="오른쪽 정렬">⇉</button>
-                        <button id="alignVcenterBtn" title="수직 가운데 정렬" type="button" aria-label="수직 가운데 정렬" class="">↕</button>
+                        <button id="alignVcenterBtn" title="수직 가운데 정렬" type="button" aria-label="수직 가운데 정렬" class="active">↕</button>
                     </div>
                     <div class="format-controls">
                         <button id="insertUnorderedListBtn" title="글머리 기호 목록" type="button" aria-label="글머리 기호 목록">● 목록</button>
@@ -8418,9 +8418,9 @@
                         </div>
                         <div class="fi-grid">
                             <div>글꼴: <strong id="panelInfoFont">맑은 고딕</strong></div>
-                            <div>크기: <strong id="panelInfoSize">16px</strong></div>
-                            <div>색상: <strong id="panelInfoColor"><span style="display:inline-block;width:9px;height:9px;border-radius:50%;background:#333333;border:1px solid #94a3b8;vertical-align:middle;margin-right:3px;"></span>#333333</strong></div>
-                            <div>스타일: <strong id="panelInfoStyle">기본</strong></div>
+                            <div>크기: <strong id="panelInfoSize">15px</strong></div>
+                            <div>색상: <strong id="panelInfoColor"><span style="display:inline-block;width:9px;height:9px;border-radius:50%;background:#d84315;border:1px solid #94a3b8;vertical-align:middle;margin-right:3px;"></span>#d84315</strong></div>
+                            <div>스타일: <strong id="panelInfoStyle">굵게</strong></div>
                         </div>
                     </div>
                     <div class="format-controls" style="margin-bottom:6px; gap:6px;">
