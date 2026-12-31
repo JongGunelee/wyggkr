@@ -9397,8 +9397,8 @@ body:has(#hubDrawer:not([hidden])) :is(#screenBoardToolbar,#windowZoomHud){z-ind
         <section class="hidden right-card" id="zone3ParamPanel">
           <h3 id="curbDesignTitle">구역③ 우측턱 · STS304</h3>
           <label>공법 <select id="selectRightMethod">
-            <option value="onsite">A · 코어 + 용접</option><option value="prefab" selected>B-1 · B-코어+조립(원안)</option>
-            <option value="devCore">B-2 · B-코어+조립(개별 코어)</option>
+            <option value="onsite">A · 코어 + 용접</option><option value="prefab">B-1 · B-코어+조립(원안)</option>
+            <option value="devCore" selected>B-2 · B-코어+조립(개별 코어)</option>
             <option value="anchorWeld">C · 앵커 + 용접</option><option value="anchorAssembly">D · 앵커 + 조립</option>
           </select></label>
           <label>턱 위 높이 <output id="rightHeightText">900 mm</output>
@@ -9431,7 +9431,7 @@ body:has(#hubDrawer:not([hidden])) :is(#screenBoardToolbar,#windowZoomHud){z-ind
               </div>
               <select id="selectLeftRailMethod" class="w-full bg-slate-950 text-emerald-200 border border-emerald-500/50 rounded-lg px-2 py-1.5 text-[11px] font-bold">
                 <option value="prefab">B-1 · B-코어+조립(원안)</option>
-                <option value="devCore">B-2 · B-코어+조립(개별 코어)</option>
+                <option value="devCore" selected>B-2 · B-코어+조립(개별 코어)</option>
                 <option value="onsite">A-코어+용접 (₩1,774,000)</option>
                 <option value="anchorWeld">C-앙커+용접 (₩1,614,000)</option>
                 <option value="anchorAssembly">D-앙커+조립 (₩1,705,000)</option>
@@ -11241,11 +11241,11 @@ body:has(#hubDrawer:not([hidden])) :is(#screenBoardToolbar,#windowZoomHud){z-ind
       walkDoorAuto: true,      // 현관 강화유리문 자동 개폐 및 실내 출입 동선 ON/OFF
       // [제56장 완전 분리] 구역 ② 좌측 개구부 석재턱 상단 STS304 난간대 독립 파라미터 기본값
       activeRailingZone: 'ramp',   // 'ramp'(구역① 우측 경사로·계단 난간대 기존) | 'leftOpening'(구역② 좌측 개구부 석재턱 난간대 신규)
-      rightRailMethod: 'prefab', rightRailHeight: 900,
+      rightRailMethod: 'devCore', rightRailHeight: 900,
       stairLeftRailMethod:'devCore', stairLeftRailHeight:900, stairRightRailMethod:'devCore', stairRightRailHeight:900,
       indoorRailMethod:'prefab', indoorRailHeight:900,
       leftRailEnabled: true,       // 좌측 개구부 석재턱 상단 난간대 표시 ON/OFF (기본 ON)
-      leftRailMethod: 'prefab',    // 'prefab'(B-코어+조립 최적안) | 'onsite'(A-코어+용접) | 'anchorWeld'(C-앙커+용접) | 'anchorAssembly'(D-앙커+조립)
+      leftRailMethod: 'devCore',   // [§202] 'devCore'(B-2 개별코어 기본값) | 'prefab'(B-1 원안) | 'onsite'(A) | 'anchorWeld'(C) | 'anchorAssembly'(D)
       leftRailHeight: 900,         // 석재턱 상단면 기준 난간 최상단 외피 높이 mm (750~1200mm, 기본 900mm · 계단참 기준 1,090mm)
       leftTopRailDia: 50.8,        // 상부 수평 손잡이 외경 mm (KS D 3536 STS304 Ø50.8)
       leftPostDia: 50.8,           // 수직 지주(LP1~LP3) 외경 mm (Ø50.8)
@@ -11294,7 +11294,7 @@ body:has(#hubDrawer:not([hidden])) :is(#screenBoardToolbar,#windowZoomHud){z-ind
     ]);
     let buildingModelLocked = true;
     // 기준 모델을 의도적으로 승인할 때만 이 서명을 갱신한다. 주차장/조경 코드는 보호 서명에서 제외한다.
-    const approvedBuildingSource = '7b4c264b';
+    const approvedBuildingSource = '691854b2';
     let buildingSourceSignature;
     let parkingSiteLocked = true;
     let parkingGroundProfile;
@@ -11655,7 +11655,15 @@ body:has(#hubDrawer:not([hidden])) :is(#screenBoardToolbar,#windowZoomHud){z-ind
     }
     function devCoreOpeningAxes(centerZ, span, clear = null, maxPitch = null) {
       const effMax = maxPitch ?? devCoreMaxPitchM('leftOpening');
-      const effClr = clear ?? (devCoreUsesHousingGap('leftOpening') ? 0.095 : DEV_CORE_SPEC.cornerClearM);
+      if (effMax >= 0.200) {
+        // [§202] 좌·우 석재기둥~지주 및 지주~지주 전 구간 동일 균등 분할 (1,850/8 = 231.25mm ≤ 250mm · 수학적 최소 7본)
+        const nInt = Math.max(2, Math.ceil(span / effMax - 1e-9));
+        const z0 = centerZ - span / 2;
+        const out = [];
+        for (let i = 1; i < nInt; i++) out.push(z0 + (span * i) / nInt);
+        return out;
+      }
+      const effClr = clear ?? 0.095;
       const a = centerZ - span / 2 + effClr;
       const b = centerZ + span / 2 - effClr;
       return devCoreSpanAxes(a, b, effMax);
@@ -19960,10 +19968,23 @@ body:has(#hubDrawer:not([hidden])) :is(#screenBoardToolbar,#windowZoomHud){z-ind
       const topDyAt=()=>0;
       const botRelAt=()=>-drop+.11;
       if(isDevCore){
+        const isHouse=devCoreUsesHousingGap('indoor');
         const clr=devCoreCornerClearM('indoor');
         const maxP=devCoreMaxPitchM('indoor');
-        const seg1=devCoreSpanAxes(clr, flat-clr, maxP);
-        const seg2=devCoreSpanAxes(flat+clr, pitch-clr, maxP);
+        let seg1, seg2;
+        if(!isHouse && maxP>=0.200){
+          // [§202] 90° 타일 코너 ±170mm 피양(대각 240.4mm ≤ 250mm) + 양 구간 최소 수량(4+4=8본 · 245~246.7mm)
+          const cClr=Math.min(0.170, Math.floor((maxP/Math.SQRT2)*1000)/1000);
+          const n1=Math.max(1, Math.ceil(Math.max(0.1, flat-cClr-0.210)/maxP - 1e-9));
+          const s1Start=Math.max(0.110, flat-cClr-n1*(maxP-0.0033));
+          const n2=Math.max(1, Math.ceil(Math.max(0.1, run-cClr-0.160)/maxP - 1e-9));
+          const s2End=Math.min(pitch-0.110, flat+cClr+n2*(maxP-0.005));
+          seg1=devCoreSpanAxes(s1Start, flat-cClr, maxP);
+          seg2=devCoreSpanAxes(flat+cClr, s2End, maxP);
+        }else{
+          seg1=devCoreSpanAxes(clr, flat-clr, maxP);
+          seg2=devCoreSpanAxes(flat+clr, pitch-clr, maxP);
+        }
         const posts=indoorSurveyStations(methodKey,[...seg1,...seg2],flat,pitch,true).map(t=>({z:t,dy:-drop,topDy:0,postH:height-radius+drop}));
         const bays=[], spans=[];
         for(let i=1;i<posts.length;i++){
@@ -20022,7 +20043,8 @@ body:has(#hubDrawer:not([hidden])) :is(#screenBoardToolbar,#windowZoomHud){z-ind
       const drop=left?e.l2TopY-e.loWallTop:0, split=e.l1BackZ;
       const height=zone.spec.railHeight/1000;
       const slopeA=split-.128, slopeB=split+.128;
-      const devEndClr=isDevCore?(devCoreUsesHousingGap(zone.id)?0.090:DEV_CORE_SPEC.cornerClearM):0.11;
+      const isHouse=isDevCore&&devCoreUsesHousingGap(zone.id);
+      const devEndClr=isDevCore?(isHouse?0.090:DEV_CORE_SPEC.cornerClearM):0.11;
       let a=g.centerZ-g.len/2+devEndClr;
       let b=g.centerZ+g.len/2-devEndClr;
       const existZ=left?e.midLandZ0-.150:a;
@@ -20030,20 +20052,44 @@ body:has(#hubDrawer:not([hidden])) :is(#screenBoardToolbar,#windowZoomHud){z-ind
       if(isDevCore){
         const clr=devCoreCornerClearM(zone.id);
         const maxP=devCoreMaxPitchM(zone.id);
-        let rawPosts;
+        let rawPosts, endExt=0.050;
         if(left){
           const stepCurbDy=(e.stepCurbTopY??((e.existTopCenterY??(e.l2TopY+0.90))-0.90))-e.loWallTop;
-          const stepClr=Math.min(clr,0.085);
-          rawPosts=[
-            {z:e.midLandZ0-stepClr,dy:stepCurbDy},
-            ...devCoreSpanAxes(e.midLandZ0+clr,split-clr,maxP).map(z=>({z,dy:drop})),
-            ...devCoreSpanAxes(split+clr,b,maxP).map(z=>({z,dy:0}))
-          ];
+          if(!isHouse && maxP>=0.200){
+            // [§202] 구역④ 수학적 최소 8본(240~245mm 균등): 단차·코너 85~160mm, 전면단부 170mm 피양 + 손잡이 B-1 동등 끝단(endExt 110mm)
+            const frontEnd=e.l1FrontZ-0.170;
+            rawPosts=[
+              {z:e.midLandZ0-0.085,dy:stepCurbDy},
+              ...devCoreSpanAxes(e.midLandZ0+0.160,split-0.160,maxP).map(z=>({z,dy:drop})),
+              ...devCoreSpanAxes(split+0.085,frontEnd,maxP).map(z=>({z,dy:0}))
+            ];
+            b=frontEnd;
+            endExt=0.110;
+          }else{
+            const stepClr=Math.min(clr,0.085);
+            rawPosts=[
+              {z:e.midLandZ0-stepClr,dy:stepCurbDy},
+              ...devCoreSpanAxes(e.midLandZ0+clr,split-clr,maxP).map(z=>({z,dy:drop})),
+              ...devCoreSpanAxes(split+clr,b,maxP).map(z=>({z,dy:0}))
+            ];
+          }
+        }else if(!isHouse && maxP>=0.200 && zone.id==='rightOpening'){
+          // [§202] 구역③ 우측 개구부 수학적 최소 2본: 사선벽·우수관·전면기둥 3등분 균등 피양(213.7mm ≤ 250mm) + 손잡이 B-1 동등 커버
+          const nInt=Math.max(2,Math.ceil(g.len/maxP-1e-9));
+          const z0=g.centerZ-g.len/2;
+          rawPosts=[];
+          for(let i=1;i<nInt;i++)rawPosts.push({z:z0+(g.len*i)/nInt,dy:0});
+          endExt=Math.max(0.050,Math.min(0.150,+((rawPosts[0].z-z0)-0.060).toFixed(4)));
+        }else if(!isHouse && maxP>=0.200 && zone.id==='stairRight'){
+          // [§202] 구역⑤ 우측 계단 수학적 최소 3본(245.0mm 균등): 후면 외벽·전면 단부 각 170mm 피양(구역④ 전면지주와 동일 Z축 정렬) + 손잡이 B-1 동등(710mm)
+          const rClr=Math.max(0.110,Math.min(0.170,(g.len-2*(maxP-0.005))/2));
+          rawPosts=devCoreSpanAxes(g.centerZ-g.len/2+rClr,g.centerZ+g.len/2-rClr,maxP).map(z=>({z,dy:0}));
+          endExt=Math.max(0.050,Math.min(0.110,+(rClr-0.060).toFixed(4)));
         }else{
           rawPosts=devCoreSpanAxes(a,b,maxP).map(z=>({z,dy:0}));
         }
         rawPosts=curbSurveyStations(zone.id,methodKey,rawPosts,{...g,split},left);
-        if(!left){a=rawPosts[0].z;b=rawPosts.at(-1).z;}
+        if(!left){a=rawPosts[0].z;b=rawPosts.at(-1).z;}else{b=rawPosts.at(-1).z;}
         const existTopOuterRel=(left&&e.existTopOuterY!=null)?(e.existTopOuterY-e.loWallTop):(drop+height);
         let topStartOuterRel=left?Math.max(existTopOuterRel,height+drop):height;
         const topEndOuterRel=height;
@@ -20075,10 +20121,10 @@ body:has(#hubDrawer:not([hidden])) :is(#screenBoardToolbar,#windowZoomHud){z-ind
         const middleRail={spans,maxSpan,omit:true,levels:[]};
         const endClearOpeningMm=left?+Math.max(0,((rawPosts[0].z-existZ)-.022-postDia/2000)*1000).toFixed(1):0;
         const runs=left?[{a:rawPosts[0].z,b:split,dy:drop},{a:split,b,dy:0}]:[{a,b,dy:0}];
-        const hand=left?(Math.hypot(b-flushZ,slope*(b-flushZ))+.05):(b-a+.10);
+        const hand=left?(Math.hypot(b-flushZ,slope*(b-flushZ))+endExt):(b-a+2*endExt);
         const postTotalLen=anchor=>posts.reduce((s,p)=>s+p.postH+(anchor?-.008:coreDepthM),0);
         return {
-          ...g,isDevCore:true,topRailDia,postDia,a:rawPosts[0].z,b,drop,split,slope,slopeDeg:Math.atan(slope)*180/Math.PI,
+          ...g,isDevCore:true,endExt,topRailDia,postDia,a:rawPosts[0].z,b,drop,split,slope,slopeDeg:Math.atan(slope)*180/Math.PI,
           slopeA,slopeB,existZ,flushZ,endGapMm:left?4:0,endClearOpeningMm,sloped:left,
           topDyAt,botRelAt,posts,postHeightsMm,minPostHeightMm:Math.min(...postHeightsMm),maxPostHeightMm:Math.max(...postHeightsMm),
           existSlopeDeg:e.existSlopeDeg||31.8,bars:[],bays,runs,lowerSegs:[],lowerLen:0,midSegLen:0,midLen:0,
@@ -20184,10 +20230,11 @@ body:has(#hubDrawer:not([hidden])) :is(#screenBoardToolbar,#windowZoomHud){z-ind
           add(top,new THREE.SphereGeometry(d/2,18,12),main,t===g.flat?'코너':'끝마개',topY+g.topDyAt(t),t);
       }else
       if(g.sloped){
+        const ext=g.endExt??.05;
         const pStart=new THREE.Vector3(x,upper+g.topDyAt(g.flushZ),g.flushZ);
         const pB=new THREE.Vector3(x,upper+g.topDyAt(g.b),g.b);
         const dir=pB.clone().sub(pStart).normalize();
-        const extB=pB.clone().addScaledVector(dir,.05);
+        const extB=pB.clone().addScaledVector(dir,ext);
         seg(top,handD,pStart.y,pStart.z,extB.y,extB.z,main,'손잡이');
         for(const [pt,sign] of [[pStart,-1],[extB,1]]){
           const cap=add(top,new THREE.SphereGeometry(handD/2,24,14),main,'끝마개',pt.y,pt.z);
@@ -20212,19 +20259,20 @@ body:has(#hubDrawer:not([hidden])) :is(#screenBoardToolbar,#windowZoomHud){z-ind
           }
         }
       }else{
+        const ext=g.endExt??.05;
         const pipe=(group,d,y,a,b,mat,name)=>{
           const geom=new THREE.CylinderGeometry(d/2,d/2,b-a,d>.03?36:20);
           geom.rotateX(Math.PI/2);
           add(group,geom,mat,name,y,(a+b)/2);
         };
         for(const r of g.runs){
-          pipe(top,handD,upper+r.dy,r.a-(r.a===g.a?.05:0),r.b+(r.b===g.b?.05:0),main,'손잡이');
+          pipe(top,handD,upper+r.dy,r.a-(r.a===g.a?ext:0),r.b+(r.b===g.b?ext:0),main,'손잡이');
           if(!isDevCore){
             pipe(lower,barD,base+r.dy+.110,r.a,r.b,sub,'하부 횡대');
             for(const mid of g.middle)pipe(lower,middleRailDiameter/1000,base+r.dy+mid,r.a,r.b,sub,'중간 난간대');
           }
         }
-        for(const [z,y] of [[g.a-.05,upper+g.drop],[g.b+.05,upper]]){
+        for(const [z,y] of [[g.a-ext,upper+g.drop],[g.b+ext,upper]]){
           add(top,new THREE.SphereGeometry(handD/2,24,14),main,'끝마개',y,z).scale.z=.5;
         }
       }
@@ -29526,6 +29574,11 @@ body:has(#hubDrawer:not([hidden])) :is(#screenBoardToolbar,#windowZoomHud){z-ind
           coreDia=highSpec?highSpec.coreHoleDia:DEV_CORE_SPEC.coreHoleDia;
           coreDepth=highSpec?highSpec.coreHoleDepth:DEV_CORE_SPEC.coreHoleDepth;
           const axes=leftSurveyStations(method,leftSimRefs.curbCenterZ||0,span,values.leftPostCount,baseline);
+          if(!values.leftWallMount&&axes.length>=2){
+            const cZ=leftSimRefs.curbCenterZ||0;
+            const zS=Math.max(cZ-span/2+.015,axes[0]-.095), zE=Math.min(cZ+span/2-.015,axes.at(-1)+.095);
+            railLength=Math.max(0.2,zE-zS);
+          }
           posts=axes.length;
           postPositions=axes.map(z=>({z}));
           parts=[
@@ -29622,16 +29675,16 @@ body:has(#hubDrawer:not([hidden])) :is(#screenBoardToolbar,#windowZoomHud){z-ind
         const curbLengthMm = Math.round(g.len * 1000);
         const totalHandrailLenMm = Math.round(g.hand * 1000);
         const lowerRailLenMm = Math.round(g.lowerLen * 1000);
-        const terminalUpperMm = g.sloped ? Math.round((g.a - g.flushZ) * 1000) : 50;
-        const terminalLowerMm = 50;
-        const clrMm = Math.round(devCoreCornerClearM(safeZone) * 1000);
-        const endClrMm = devCoreUsesHousingGap(safeZone) ? 90 : clrMm;
+        const extMm = Math.round((g.endExt ?? 0.05) * 1000);
+        const terminalUpperMm = g.sloped ? Math.round((g.a - g.flushZ) * 1000) : extMm;
+        const terminalLowerMm = extMm;
+        const endClrMm = !curb.indoor && g.posts.length ? Math.round(Math.min(g.posts[0].z - (g.centerZ - g.len/2), (g.centerZ + g.len/2) - g.posts.at(-1).z) * 1000) : Math.round(devCoreCornerClearM(safeZone) * 1000);
         const terminalSummary = isDevCore
           ? (g.sloped
-            ? `B-2 단차 ±${clrMm}mm·단부 ${endClrMm}mm 피양 · 상단 기존난간 4mm 밀착(안목 ${g.endClearOpeningMm}mm) · 소구경코어 ${q.n}공 · 측벽 연단여유 70mm`
+            ? `B-2 단차·단부 최소수량 피양(전면 ${Math.round((g.centerZ+g.len/2-g.b)*1000)}mm) · 상단 기존난간 4mm 밀착(안목 ${g.endClearOpeningMm}mm) · 소구경코어 ${q.n}공 · 측벽 연단여유 70mm`
             : curb.indoor
-              ? `B-2 ㄱ자 0° 수평 · 90° 코너 ±${clrMm}mm 피양 · 개별코어 수직재 ${q.n}본(무가로대) · 양단 50mm`
-              : `B-2 단부 ${endClrMm}mm 피양 · 개별코어 수직재 ${q.n}본(Ø${postDia}) · 무가로대 · ${curb.stair ? '측벽 연단여유 70mm' : '석재턱 폭 ' + curbWidthMm + 'mm'}`)
+              ? `B-2 ㄱ자 0° 수평 · 90° 코너 최소수량 피양 · 개별코어 수직재 ${q.n}본(무가로대) · 양단 50mm`
+              : `B-2 양단 구조물 ${endClrMm}mm 피양(손잡이 연장 ${extMm}mm) · 개별코어 수직재 ${q.n}본(Ø${postDia}) · 무가로대 · ${curb.stair ? '측벽 연단여유 70mm' : '석재턱 폭 ' + curbWidthMm + 'mm'}`)
           : (g.sloped
             ? `상단 기존난간 4mm 밀착(연장 ${terminalUpperMm}mm·보조간살 안목 ${g.endClearOpeningMm}mm) · 하단 돌출 ${terminalLowerMm}mm · 측벽 폭 ${curbWidthMm}mm`
             : curb.indoor?'ㄱ자 0° 완전 수평 · 하부 바닥 통일 정착 3개소 · 90° 직각 접합 · 양단 50 mm':`${curb.stair ? '측벽' : '석재턱'} 폭 ${curbWidthMm}mm · 상·하단부 돌출 각 ${terminalUpperMm}mm (지주~단부 각 110mm)`);
@@ -29715,9 +29768,8 @@ body:has(#hubDrawer:not([hidden])) :is(#screenBoardToolbar,#windowZoomHud){z-ind
         terminalEndOpeningMm = +Math.max(0, endCenterMm - postDia / 2).toFixed(1);
         terminalUpperMm = state.leftWallMount ? endCenterMm : isDevCore?80:95;
         terminalLowerMm = state.leftWallMount ? endCenterMm : isDevCore?80:95;
-        const leftClrMm = devCoreUsesHousingGap('leftOpening') ? 95 : Math.round(DEV_CORE_SPEC.cornerClearM * 1000);
         terminalSummary = isDevCore
-          ? `B-2 기둥 ${leftClrMm}mm 피양 · 개별코어 수직재 ${tk.posts}본(무가로대) · 상부 벽체 플랜지 ${state.leftWallMount ? '2EA' : '미사용'} (벽면 순안목 ${terminalEndOpeningMm}mm)`
+          ? `B-2 기둥 ${endCenterMm}mm 균등 피양 · 개별코어 수직재 ${tk.posts}본(무가로대) · 상부 벽체 플랜지 ${state.leftWallMount ? '2EA' : '미사용'} (벽면 순안목 ${terminalEndOpeningMm}mm)`
           : (state.leftWallMount
             ? `석재턱 폭 ${curbWidthMm}mm · 상·하단 벽체 플랜지 4개 (지주~벽체 중심 ${endCenterMm}mm · 순안목 ${terminalEndOpeningMm}mm)`
             : `석재턱 폭 ${curbWidthMm}mm · 상·하단부 돌출 각 95mm 밀폐 캡 마감 (개구부 전체 ${curbLengthMm}mm)`);
@@ -48833,7 +48885,8 @@ body:has(#hubDrawer:not([hidden])) :is(#screenBoardToolbar,#windowZoomHud){z-ind
         }
         const offset=THREE.MathUtils.clamp((sp.curb.spec.curbOffset||0)/1000,-Math.max(.02,g.w/2-.085),Math.max(.02,g.w/2-.085));
         posts=g.posts.map(p=>({x:g.centerX+offset,z:p.z,y:(sp.curb.stair?eastCheeks.loWallTop:(state.stepCount*state.riserHeight+state.leftCurbAboveLanding)/1000)+p.dy}));
-        rail=g.sloped?[[g.centerX,g.flushZ],[g.centerX,g.b+.05/Math.hypot(1,g.slope)]]:[[g.centerX,g.a-.05],[g.centerX,g.b+.05]];
+        const ext=g.endExt??.05;
+        rail=g.sloped?[[g.centerX,g.flushZ],[g.centerX,g.b+ext/Math.hypot(1,g.slope)]]:[[g.centerX,g.a-ext],[g.centerX,g.b+ext]];
       }
       const base=Math.min(...posts.map(p=>p.y));
       const toLocal=([x,z])=>[(z-origin[1])*1000,(x-origin[0])*1000];
@@ -52433,7 +52486,18 @@ table{border-collapse:collapse;width:100%;font-size:11px}th,td{border:1px solid 
       const cDepRow = document.getElementById('leftCoreDepthRow');
       if (cDiaRow) cDiaRow.hidden = isAnchor;
       if (cDepRow) cDepRow.hidden = isAnchor;
-      setTxt('valLeftFixModeTag', isAnchor ? `베이스 3개소 · M10앙커 ${pCnt * 4}EA` : `습식코어 ${pCnt}공 매립`);
+      const _isLdc = isDevCoreMethod(state.leftRailMethod);
+      const _zmL = _isLdc ? getZoneModeledMetrics('leftOpening', state.leftRailMethod) : null;
+      const effPCnt = _zmL ? _zmL.postCount : pCnt;
+      const effTopD = _zmL ? _zmL.topRailDia : Number(state.leftTopRailDia);
+      const effPostD = _zmL ? _zmL.postDia : Number(state.leftPostDia);
+      const effCoreD = _zmL ? _zmL.coreHoleDia : state.leftCoreHoleDia;
+      const effCoreDep = _zmL ? _zmL.coreHoleDepth : state.leftCoreHoleDepth;
+      const effMaxPitch = _zmL ? _zmL.maxPostSpanMm : bayCenterMm;
+      const effClearGap = _zmL ? _zmL.balusterClearOpeningMm : clearGapExact;
+      const effEdgeClr = _zmL ? Math.max(0, Math.round(curbWMm / 2 - Math.abs(state.leftCurbOffset || 0) - effCoreD / 2)) : edgeClearMm;
+      const _isLHouse = devCoreUsesHousingGap('leftOpening');
+      setTxt('valLeftFixModeTag', isAnchor ? `베이스 ${effPCnt}개소 · M10앙커 ${effPCnt * 4}EA` : (_isLdc ? `개별코어 ${effPCnt}공 매립 (Ø${effCoreD}×${effCoreDep})` : `습식코어 ${effPCnt}공 매립`));
 
       const rawEst = LEFT_OPENING_ESTIMATE_DATA[state.leftRailMethod] || LEFT_OPENING_ESTIMATE_DATA.prefab;
       const curEst = designEstimate('leftOpening',rawEst.key,rawEst);
@@ -52445,26 +52509,26 @@ table{border-collapse:collapse;width:100%;font-size:11px}th,td{border:1px solid 
         if (r) r.className = L === curEst.letter ? 'bg-emerald-950/45 text-emerald-200 font-bold border-l-4 border-emerald-400 cursor-pointer' : 'hover:bg-slate-800/40 text-slate-300 cursor-pointer';
       });
 
-      const totalBal=(pCnt-1)*bPerBay;
-      const postCutMm=Math.round(hMm-state.leftTopRailDia/2+(isAnchor?-8:state.leftCoreHoleDepth));
-      const postExposedMm=Math.round(hMm-state.leftTopRailDia/2);
-      const railCenterMm=+(hMm-state.leftTopRailDia/2).toFixed(1);
+      const totalBal=_isLdc?0:(pCnt-1)*bPerBay;
+      const postCutMm=Math.round(hMm-effTopD/2+(isAnchor?-8:effCoreDep));
+      const postExposedMm=Math.round(hMm-effTopD/2);
+      const railCenterMm=+(hMm-effTopD/2).toFixed(1);
       setCommonDesignBom('leftOpening',state.leftRailMethod,'leftBomTableBody');
 
-      // [제66장] 구역② 전용 단면도 SVG · 높이 분해표 · 법규 체크리스트 · 자재스펙 · 시공 특기시방 전수 실시간 동기화
+      // [제66장·§202] 구역② 전용 단면도 SVG · 높이 분해표 · 법규 체크리스트 · 자재스펙 · 시공 특기시방 전수 실시간 동기화
       setTxt('svgLeftCurbLabel', `폭 ${curbWMm} × +${curbAbove}mm`);
       setTxt('svgLeftCurbStepTxt', `턱 +${curbAbove}mm`);
       setTxt('svgLeftCurbTopH', `현재: ${hMm.toLocaleString()} mm (${state.leftHeightDatum === 'landingFloor' ? '계단참기준 환산' : '법정원칙'})`);
       setTxt('svgLeftLandingH', `현재: ${totalFromLanding.toLocaleString()} mm`);
       setTxt('svgLeftCurbDim', `단일 석재턱 폭 ${curbWMm}mm · 돌출 +${curbAbove}mm (총 ${curbTotalHMm}mm)`);
-      const edgeL = Math.round(curbWMm / 2 + (state.leftCurbOffset || 0) - halfFootprint);
-      const edgeR = Math.round(curbWMm / 2 - (state.leftCurbOffset || 0) - halfFootprint);
+      const effHalfFoot = _isLdc ? (effCoreD / 2) : halfFootprint;
+      const edgeL = Math.round(curbWMm / 2 + (state.leftCurbOffset || 0) - effHalfFoot);
+      const edgeR = Math.round(curbWMm / 2 - (state.leftCurbOffset || 0) - effHalfFoot);
       setTxt('svgLeftEdgeClearL', `여유 ${edgeL}mm`);
       setTxt('svgLeftEdgeClearR', `여유 ${edgeR}mm`);
-      setTxt('svgLeftCoreDepth', isAnchor ? `앙커 145` : `깊이 ${state.leftCoreHoleDepth}`);
-      const _isLdc = isDevCoreMethod(state.leftRailMethod);
-      setTxt('svgLeftPostDia', _isLdc ? `개별수직재 Ø${DEV_CORE_SPEC.postDia}` : `지주 Ø${Number(state.leftPostDia).toFixed(1)}`);
-      setTxt('svgLeftCoreDia', isAnchor ? `베이스 120×120 · M10×4` : (_isLdc ? `소구경코어 Ø${DEV_CORE_SPEC.coreHoleDia}×${DEV_CORE_SPEC.coreHoleDepth} (무가로대)` : `코어 Ø${state.leftCoreHoleDia} (무수축 몰탈)`));
+      setTxt('svgLeftCoreDepth', isAnchor ? `앙커 145` : `깊이 ${effCoreDep}`);
+      setTxt('svgLeftPostDia', _isLdc ? `개별수직재 Ø${effPostD}` : `지주 Ø${effPostD.toFixed(1)}`);
+      setTxt('svgLeftCoreDia', isAnchor ? `베이스 120×120 · M10×4` : (_isLdc ? `소구경코어 Ø${effCoreD}×${effCoreDep} (무가로대)` : `코어 Ø${effCoreD} (무수축 몰탈)`));
 
       const z2BreakEl = document.getElementById('leftHeightBreakdownBox');
       if (z2BreakEl) {
@@ -52475,7 +52539,7 @@ table{border-collapse:collapse;width:100%;font-size:11px}th,td{border:1px solid 
           <div>• <b>적용 기준:</b> ${isLanding ? '계단참 바닥(FL+450, 턱 포함)' : `폭 ${curbWMm}mm · 돌출 +${curbAbove}mm(총 ${curbTotalHMm}mm) 석재턱 상면 (모델 기준)`} — <span class="text-amber-300 font-bold">${lawVerdict}</span></div>
           <div>• <b>석재턱 상면 → 최상단 외피(순난간):</b> <b class="text-emerald-300">${hMm.toLocaleString()} mm</b> (파이프 중심 ${railCenterMm}mm)</div>
           <div>• <b>계단참 바닥(FL+450) → 최상단 외피:</b> <b class="text-sky-300">${totalFromLanding.toLocaleString()} mm</b> (석재턱 +${curbAbove}mm 합산)</div>
-          <div>• <b>지주 노출 / 총 절단길이:</b> 노출 <b>${postExposedMm} mm</b> / 총 절단 <b>${postCutMm} mm</b> (${isAnchor ? '베이스 8t 차감' : `코어 매립 ${state.leftCoreHoleDepth}mm 포함`})</div>
+          <div>• <b>지주 노출 / 총 절단길이:</b> 노출 <b>${postExposedMm} mm</b> / 총 절단 <b>${postCutMm} mm</b> (${isAnchor ? '베이스 8t 차감' : `코어 매립 ${effCoreDep}mm 포함`})</div>
         `;
       }
 
@@ -52488,19 +52552,32 @@ table{border-collapse:collapse;width:100%;font-size:11px}th,td{border:1px solid 
             val: `턱 상면 ${hMm}mm / 계단참 기준 ${totalFromLanding}mm (${state.leftHeightDatum === 'landingFloor' ? '계단참 기준 선택' : '턱 상면 기준'})`,
             ok: false
           },
-          {
+          _isLdc ? {
+            name: _isLHouse ? '개별코어 수직재 순수 안목 (주택기준)' : '개별코어 수직재 중심 간격 (산안규칙 제13조)',
+            rule: _isLHouse ? '주택건설기준 제18조 순수 안목 100 mm 이하와 비교합니다.' : '산안규칙 제13조 제2호 단서(전 경간 중심 ≤250 mm 시 중간대 생략 예외)와 비교합니다.',
+            links: _isLHouse ? ['housing','interior'] : ['safety'],
+            val: `개별수직재 ${effPCnt}본(Ø${effPostD}) · 균등 중심 ${effMaxPitch.toFixed(1)}mm · 순안목 ${effClearGap.toFixed(1)}mm`,
+            ok: _isLHouse ? effClearGap <= 100 : effMaxPitch <= 250 + 1e-6
+          } : {
             name: '경간별 수직 간살 순수 안목 (영유아 추락방지)',
             rule: '순수 안목 100 mm와 비교합니다. 적용 구역과 조건은 원문을 확인합니다.', links:['housing','interior'],
             val: `경간 ${Math.round(bayCenterMm)}mm · 간살 ${bPerBay}개(총 ${totalBal}본) → 순수 안목 ${clearGapMm.toFixed(1)}mm`,
             ok: clearGapExact <= 100
           },
           {
-            name: '양단 석재기둥 벽체 플랜지 & 벽면 안목',
-            rule: '끝 지주 중심 이격 125mm → 순수 벽면 안목 99.6mm (≤100mm) · 구조체 정착 및 하중 전달 별도 확인',
-            val: state.leftWallMount !== false ? '벽체 플랜지 4EA 직결 · 벽면 안목 99.6mm' : '엔드캡 마감 (벽체 직결 OFF)',
+            name: '양단 석재기둥 벽체 플랜지 & 벽면 이격',
+            rule: _isLdc ? `양단 기둥 균등 이격 ${_zmL.terminalUpperMm}mm (≤250mm) · 구조체 정착 및 하중 전달 별도 확인` : '끝 지주 중심 이격 125mm → 순수 벽면 안목 99.6mm (≤100mm) · 구조체 정착 및 하중 전달 별도 확인',
+            val: state.leftWallMount !== false
+              ? (_isLdc ? `상부 벽체 플랜지 2EA 직결(무가로대) · 기둥 중심이격 ${_zmL.terminalUpperMm}mm` : '벽체 플랜지 4EA 직결 · 벽면 안목 99.6mm')
+              : '엔드캡 마감 (벽체 직결 OFF)',
             ok: state.leftWallMount !== false
           },
-          {
+          _isLdc ? {
+            name: '무가로대 개별 직매립 구조 (중·하단 가로대 생략)',
+            rule: '개별 소구경코어 직매립으로 하부 횡대 및 중간대를 생략해 석재턱 배수·청소성을 개선합니다.',
+            val: `무가로대 직매립 · 하부틈 0mm · 상부 Ø${effTopD} / 수직 Ø${effPostD}`,
+            ok: true
+          } : {
             name: '하부 수평 횡대 바닥 안목 (석재턱 상면)',
             rule: '하부 횡대 중심 +110mm → 석재턱 상면~횡대 하단 순수 안목 97.3mm (≤100mm)',
             val: '하부 횡대 Ø' + Number(state.leftSubPipeDia).toFixed(1) + ' · 바닥 순수 안목 97.3mm',
@@ -52510,9 +52587,9 @@ table{border-collapse:collapse;width:100%;font-size:11px}th,td{border:1px solid 
             name: isAnchor ? `폭 ${curbWMm}·높이 +${curbAbove}mm(총 ${curbTotalHMm}) 석재턱 앙커 정착·연단 검토` : `폭 ${curbWMm}·높이 +${curbAbove}mm(총 ${curbTotalHMm}) 석재턱 습식 코어·연단 여유`,
             rule: isAnchor ? '베이스 120×120 앙커 4공 시 석재턱 연단 균열 주의 (습식 코어 B공법 권장)' : '코어 매립 깊이 ≥100mm · 양측 석재 연단 여유 ≥65mm 확보',
             val: isAnchor
-              ? `M10 앙커 ${pCnt * 4}EA · 최소 연단 여유 ${edgeClearMm}mm`
-              : `코어 Ø${state.leftCoreHoleDia}×${state.leftCoreHoleDepth}mm (${pCnt}공) · 최소 연단 여유 ${edgeClearMm}mm`,
-            ok: !isAnchor && state.leftCoreHoleDepth >= 100 && edgeClearMm >= 65
+              ? `M10 앙커 ${effPCnt * 4}EA · 최소 연단 여유 ${effEdgeClr}mm`
+              : `코어 Ø${effCoreD}×${effCoreDep}mm (${effPCnt}공) · 최소 연단 여유 ${effEdgeClr}mm`,
+            ok: !isAnchor && effCoreDep >= 100 && effEdgeClr >= 65
           }
         ];
         z2ChkEl.innerHTML = z2Checks.map((c) => {
@@ -52523,15 +52600,15 @@ table{border-collapse:collapse;width:100%;font-size:11px}th,td{border:1px solid 
         }).join('');
       }
 
-      setTxt('leftSelectedMethodSpec', `[구역② 선택 공법 ${curEst.letter} · ${curEst.name}] 폭 ${curbWMm}mm · 돌출높이 +${curbAbove}mm(총 ${curbTotalHMm}mm) 단일 석재턱 ${isAnchor ? `베이스 ${pCnt}개소·M10 앙커 ${pCnt * 4}EA` : `습식코어 ${pCnt}공(Ø${state.leftCoreHoleDia}×${state.leftCoreHoleDepth}mm)`} · 스팬 ${(spanMm / 1000).toFixed(2)}m · 지주 ${pCnt}본 · 간살 ${totalBal}본(안목 ${clearGapExact.toFixed(1)}mm)`);
-      setTxt('leftSpecTopDia', `Ø${Number(state.leftTopRailDia).toFixed(1)}mm`);
-      setTxt('leftSpecPostInfo', `${pCnt}본 (경간 ${Math.round(bayCenterMm)}mm · 외경 Ø${Number(state.leftPostDia).toFixed(1)}mm)`);
-      setTxt('leftSpecSubDia', `Ø${Number(state.leftSubPipeDia).toFixed(1)}mm`);
-      setTxt('leftSpecBalInfo', `경간당 ${bPerBay}개 · 총 ${totalBal}본 (안목 ${clearGapExact.toFixed(1)}mm ${clearGapExact <= 100 ? '≤100mm 적합' : '>100mm 주의'})`);
-      setTxt('leftSpecFixInfo', isAnchor ? `베이스 120×120×8t (${pCnt}개소) + M10 앙커 ${pCnt * 4}EA + 4면 실리콘·PVC캡 (최소 연단여유 ${edgeClearMm}mm)` : `습식코어 Ø${state.leftCoreHoleDia}×${state.leftCoreHoleDepth}mm (${pCnt}공) + 60MPa 무수축 몰탈 + 돔좌대 (최소 연단여유 ${edgeClearMm}mm)`);
-      setTxt('leftSpecCurbOffset', `${state.leftCurbOffset >= 0 ? '+' : ''}${state.leftCurbOffset}mm · 최소 연단여유 ${edgeClearMm}mm`);
-      setTxt('leftSpecCoreText', isAnchor ? `베이스플레이트 ${pCnt}개소 · M10 앙커 ${pCnt * 4}EA 천공·체결 후 4면 비오염성 실리콘 및 PVC 볼트캡 마감` : `습식 다이아몬드 코어 Ø${state.leftCoreHoleDia}×깊이 ${state.leftCoreHoleDepth}mm ${pCnt}공 천공 후 60MPa 무수축 몰탈 충진 및 돔좌대·비오염성 코킹 마감`);
-      setTxt('leftSpecBalGapText', `경간 ${Math.round(bayCenterMm)}mm · 간살 ${bPerBay}개(안목 ${clearGapExact.toFixed(1)}mm ${clearGapMm <= 100 ? '≤100mm' : '>100mm'}) · 하부 횡대 안목 97.3mm`);
+      setTxt('leftSelectedMethodSpec', `[구역② 선택 공법 ${curEst.letter} · ${curEst.name}] 폭 ${curbWMm}mm · 돌출높이 +${curbAbove}mm(총 ${curbTotalHMm}mm) 단일 석재턱 ${isAnchor ? `베이스 ${effPCnt}개소·M10 앙커 ${effPCnt * 4}EA` : `습식코어 ${effPCnt}공(Ø${effCoreD}×${effCoreDep}mm)`} · 스팬 ${(spanMm / 1000).toFixed(2)}m · ${_isLdc ? `개별수직재 ${effPCnt}본(균등 ${effMaxPitch.toFixed(1)}mm · 무가로대)` : `지주 ${effPCnt}본 · 간살 ${totalBal}본(안목 ${effClearGap.toFixed(1)}mm)`}`);
+      setTxt('leftSpecTopDia', `Ø${effTopD.toFixed(1)}mm`);
+      setTxt('leftSpecPostInfo', `${effPCnt}본 (경간 ${Math.round(effMaxPitch)}mm · 외경 Ø${effPostD.toFixed(1)}mm)`);
+      setTxt('leftSpecSubDia', _isLdc ? `없음(무가로대 · 수직 Ø${effPostD.toFixed(1)}mm)` : `Ø${Number(state.leftSubPipeDia).toFixed(1)}mm`);
+      setTxt('leftSpecBalInfo', _isLdc ? `별도 간살 없음 (개별코어 수직재 ${effPCnt}본 · 중심 ${effMaxPitch.toFixed(1)}mm ≤250mm)` : `경간당 ${bPerBay}개 · 총 ${totalBal}본 (안목 ${clearGapExact.toFixed(1)}mm ${clearGapExact <= 100 ? '≤100mm 적합' : '>100mm 주의'})`);
+      setTxt('leftSpecFixInfo', isAnchor ? `베이스 120×120×8t (${effPCnt}개소) + M10 앙커 ${effPCnt * 4}EA + 4면 실리콘·PVC캡 (최소 연단여유 ${effEdgeClr}mm)` : `습식코어 Ø${effCoreD}×${effCoreDep}mm (${effPCnt}공) + 60MPa 무수축 몰탈 + ${_isLdc ? '소형 로제트 Ø54' : '돔좌대'} (최소 연단여유 ${effEdgeClr}mm)`);
+      setTxt('leftSpecCurbOffset', `${state.leftCurbOffset >= 0 ? '+' : ''}${state.leftCurbOffset}mm · 최소 연단여유 ${effEdgeClr}mm`);
+      setTxt('leftSpecCoreText', isAnchor ? `베이스플레이트 ${effPCnt}개소 · M10 앙커 ${effPCnt * 4}EA 천공·체결 후 4면 비오염성 실리콘 및 PVC 볼트캡 마감` : `습식 다이아몬드 코어 Ø${effCoreD}×깊이 ${effCoreDep}mm ${effPCnt}공 천공 후 60MPa 무수축 몰탈 충진 및 ${_isLdc ? '소형 로제트(Ø54)' : '돔좌대'}·비오염성 코킹 마감`);
+      setTxt('leftSpecBalGapText', _isLdc ? `균등 중심 ${effMaxPitch.toFixed(1)}mm(≤250mm 산안법 적합 · 순안목 ${effClearGap.toFixed(1)}mm) · 무가로대 직매립` : `경간 ${Math.round(bayCenterMm)}mm · 간살 ${bPerBay}개(안목 ${clearGapExact.toFixed(1)}mm ${clearGapMm <= 100 ? '≤100mm' : '>100mm'}) · 하부 횡대 안목 97.3mm`);
 
       if (state.activeRailingZone === 'leftOpening') {
         const cBanner = document.getElementById('complianceBanner');
